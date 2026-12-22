@@ -34,3 +34,9 @@ Uwaga: `upgrade-all` jest eksperymentalne i obecnie zakłada konfigurację `/etc
 `npt-get install openssh` oraz `npt-get install cups` przygotowują konfigurację NixOS, budują ją i pokazują zmiany. OpenSSH włącza zdalny dostęp przez SSH. Dopiero po wpisaniu `TAK` program zapisuje konfigurację w `/etc/nixos` i wykonuje `nixos-rebuild switch`. Wymagane są uprawnienia sudo. Przełączenie może zmienić działające usługi lub sesję. Jeśli zawiedzie po zapisaniu plików, pozostają one zmienione.
 
 Obsługiwany jest obecnie układ `/etc/nixos#sona` z `imports = [ ./hardware-configuration.nix ... ]`. Plik `npt-get-services.nix` jest zarządzany przez program; zmienionego ręcznie pliku program nie nadpisze. Fenrir i espeakup wymagają ręcznego sprawdzenia konfiguracji dostępności; `npt-get system plan fenrir` i `npt-get system plan espeakup` pomagają ją sprawdzić. Przepisów nie ma jeszcze dla innych pakietów systemowych. Zwykłe pakiety są instalowane do profilu użytkownika. Nie wszystkie zachowania apt-get są dostępne.
+
+## Smart install
+
+`npt-get install NAZWA` dla pojedynczej prostej nazwy oraz `npt-get smart NAZWA` sprawdzają opis, stronę i przepis Nix pakietu oraz szukają dokładnej nazwy `services.NAZWA.enable` w opcjach NixOS. Wypisywane fragmenty przepisu są wskazówkami, nie analizą całego kodu źródłowego programu. Wybierz `P`, by zainstalować w profilu, `S`, by przygotować wykrytą usługę, lub `A`, by anulować. Instalacja systemowa nadal wymaga zbudowania systemu i osobnego potwierdzenia `TAK`.
+
+Zgodność nazw nie gwarantuje prawidłowej konfiguracji. Brak wyniku nie oznacza, że pakiet nie wymaga konfiguracji. Wyszukiwanie opcji systemowych obsługuje obecnie `/etc/nixos#sona`. W przypadku Fenrir i espeakup program kieruje do ręcznego sprawdzenia dostępności. Nazwy flake i instalacja wielu pakietów działają bez tego sprawdzenia.

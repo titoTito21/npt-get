@@ -115,7 +115,10 @@ SYSTEM_RECIPES = {
 MANAGED_HEADER = '# Plik zarządzany przez npt-get. Nie edytuj ręcznie.\n'
 
 
-def system_install(names):
+def system_install(names, detected_options=None):
+    detected_options = detected_options or {}
+    recipes = dict(SYSTEM_RECIPES)
+    recipes.update(detected_options)
     source = Path('/etc/nixos')
     config = source / 'configuration.nix'
     module = source / 'npt-get-services.nix'
@@ -130,8 +133,8 @@ def system_install(names):
     if module.exists():
         current = module.read_text()
         lines = current.splitlines()
-        allowed = {f'  {option} = true;' for option, _ in SYSTEM_RECIPES.values()}
-        if len(lines) < 3 or lines[0] != MANAGED_HEADER.strip() or lines[1] != '{ ... }: {' or lines[-1] != '}' or any(line not in allowed for line in lines[2:-1]):
+        allowed_line = re.compile(r'  services\.[A-Za-z0-9_-]+\.enable = true;')
+        if len(lines) < 3 or lines[0] != MANAGED_HEADER.strip() or lines[1] != '{ ... }: {' or lines[-1] != '}' or any(not allowed_line.fullmatch(line) for line in lines[2:-1]):
             print('Istniejący plik npt-get-services.nix nie jest obsługiwany. Przerwano.', file=sys.stderr); return 1
         enabled = {line.strip().split(' = ')[0] for line in lines[2:-1]}
         if module_import not in original_config:
@@ -142,7 +145,9 @@ def system_install(names):
             print('Nie rozpoznano sposobu importowania modułów w configuration.nix. Przerwano.', file=sys.stderr); return 1
         next_config = original_config.replace(import_line, import_line + ' ' + module_import, 1)
         enabled = set()
-    selected = {SYSTEM_RECIPES[name][0] for name in names}
+    selected = {recipes[name][0] for name in names}
+    if any(not re.fullmatch(r'services\.[A-Za-z0-9_-]+\.enable', option) for option in selected):
+        print('Nieprawidłowa opcja usługi.', file=sys.stderr); return 1
     if selected <= enabled:
         print('Wybrane przepisy są już w konfiguracji npt-get.'); return 0
     enabled |= selected
@@ -157,7 +162,7 @@ def system_install(names):
     (staged / 'configuration.nix').write_text(next_config)
     (staged / 'npt-get-services.nix').write_text(new_module)
     for name in names:
-        print(f'{name}: zostanie włączona {SYSTEM_RECIPES[name][1]}.', flush=True)
+        print(f'{name}: zostanie włączona {recipes[name][1]}.', flush=True)
     print(f'Projekt konfiguracji: {staged}. Buduję system przed zastosowaniem.', flush=True)
     code = run(['nix', 'build', '--no-link', str(staged) + '#nixosConfigurations.sona.config.system.build.toplevel'])
     if code: return code
@@ -185,6 +190,74 @@ def system_install(names):
     return code
 
 
+def nix_json(args):
+    try:
+        result = subprocess.run(args, text=True, capture_output=True, timeout=90, check=False)
+        if result.returncode:
+            return None, result.stderr.strip() or 'Nix zwrócił błąd.'
+        return json.loads(result.stdout), None
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return None, str(exc)
+
+
+def inspect_package(name):
+    """Return hints, never a proof that a package needs a system service."""
+    meta, meta_error = nix_json(['nix', 'eval', '--json', f'nixpkgs#{name}.meta', '--apply',
+        'm: { description = m.description or null; homepage = m.homepage or null; position = m.position or null; }'])
+    services, service_error = nix_json(['nix', 'eval', '--json',
+        '/etc/nixos#nixosConfigurations.sona.options.services', '--apply', 'builtins.attrNames'])
+    found = None
+    if services is not None and name in services:
+        opt, error = nix_json(['nix', 'eval', '--json',
+            f'/etc/nixos#nixosConfigurations.sona.options.services.{name}.enable', '--apply',
+            'x: { description = x.description; type = x.type.name; }'])
+        if opt and opt.get('type') == 'bool': found = opt
+        elif error: service_error = error
+    hints = []
+    if isinstance(meta, dict) and isinstance(meta.get('position'), str):
+        path = meta['position'].rsplit(':', 1)[0]
+        if path.startswith('/nix/store/') and path.endswith('.nix'):
+            try:
+                src = Path(path)
+                if src.stat().st_size <= 200000:
+                    for line in src.read_text(errors='replace').splitlines():
+                        if re.search(r'\b(systemd|service|daemon|udev)\b', line, re.I):
+                            hints.append(line.strip()[:200])
+                            if len(hints) == 5: break
+            except OSError:
+                pass
+    return meta, meta_error, found, service_error, hints
+
+
+def smart_install(name):
+    if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_-]*', name):
+        print('Smart install obsługuje pojedynczą prostą nazwę z nixpkgs.', file=sys.stderr); return 1
+    print(f'Sprawdzam metadane pakietu {name} i opcje NixOS...', flush=True)
+    meta, meta_error, option, service_error, hints = inspect_package(name)
+    if meta_error:
+        print(f'Nie udało się odczytać metadanych: {meta_error}', file=sys.stderr)
+    if isinstance(meta, dict):
+        if meta.get('description'): print(f'Opis: {meta["description"]}')
+        if meta.get('homepage'): print(f'Dokumentacja: {meta["homepage"]}')
+        if meta.get('position'): print(f'Przepis Nix: {meta["position"]}')
+    for hint in hints: print(f'Wskazówka z przepisu: {hint}')
+    if service_error:
+        print(f'Nie udało się sprawdzić opcji systemowych: {service_error}', file=sys.stderr)
+    if option:
+        print(f'Znaleziono opcję services.{name}.enable: {option.get("description", "")}')
+        print('Zgodność nazw nie dowodzi, że opcja odpowiada temu pakietowi ani że wystarczy sama opcja.')
+    else:
+        print('Nie znaleziono pasującej opcji usługi lub nie udało się jej sprawdzić. To nie dowodzi, że konfiguracja systemu jest zbędna.')
+    print('Wybierz P, aby zainstalować pakiet w profilu, S, aby przygotować znalezioną opcję systemową, albo A, aby anulować.', flush=True)
+    try: choice = input('Wybór: ').strip().upper()
+    except EOFError:
+        print('Brak odpowiedzi. Anulowano.'); return 1
+    if choice == 'P': return run(['nix', 'profile', 'add', package(name)])
+    if choice == 'S' and option:
+        return system_install([name], {name: (f'services.{name}.enable', option.get('description', name))})
+    print('Anulowano.'); return 1
+
+
 def main():
     p = argparse.ArgumentParser(prog='npt-get', description='Pakiety Nix w profilu użytkownika')
     sub = p.add_subparsers(dest='command', required=True)
@@ -194,6 +267,7 @@ def main():
     system = sub.add_parser('system', help='przygotuj zmiany systemowe do przejrzenia')
     system.add_argument('action', choices=['plan', 'upgrade-plan'])
     system.add_argument('package', nargs='?', choices=['fenrir', 'espeakup'])
+    smart = sub.add_parser('smart', help='sprawdź pakiet i opcje systemu'); smart.add_argument('package')
     s = sub.add_parser('search', help='wyszukaj w nixpkgs'); s.add_argument('query')
     sub.add_parser('upgrade-all', help='zaktualizuj system i wykryte profile użytkownika')
     sub.add_parser('list', help='wyświetl profil')
@@ -212,7 +286,14 @@ def main():
             if len(system_names) != len(a.packages):
                 print('Instaluj pakiety systemowe i pakiety profilu osobno.', file=sys.stderr); return 1
             return system_install(system_names)
+        if len(a.packages) == 1 and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_-]*', a.packages[0]):
+            return smart_install(a.packages[0])
         return run(['nix', 'profile', 'add', *[package(x) for x in a.packages]])
+    if a.command == 'smart':
+        if a.package in SYSTEM_RECIPES: return system_install([a.package])
+        if a.package in ('fenrir', 'espeakup'):
+            print('Ten pakiet wymaga sprawdzenia dostępności. Użyj npt-get system plan NAZWA.', file=sys.stderr); return 1
+        return smart_install(a.package)
     if a.command in ('remove', 'purge'):
         if any(x.startswith('-') for x in a.packages): p.error('Nieprawidłowa nazwa pakietu')
         if a.command == 'purge': print('Uwaga: konfiguracja i dane użytkownika pozostają na miejscu.', flush=True)
