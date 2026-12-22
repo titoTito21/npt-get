@@ -214,21 +214,44 @@ def inspect_package(reference):
     ref = package(reference)
     hint = package_name(reference)
     meta, meta_error = nix_json(['nix', 'eval', '--json', f'{ref}.meta', '--apply',
-        'm: { description = m.description or null; homepage = m.homepage or null; position = m.position or null; }'])
+        'm: { description = m.description or null; homepage = m.homepage or null; position = m.position or null; mainProgram = m.mainProgram or null; }'])
     groups, option_error = nix_json(['nix', 'eval', '--json',
         '/etc/nixos#nixosConfigurations.sona.options', '--apply',
         'x: builtins.mapAttrs (_: builtins.attrNames) (builtins.intersectAttrs { services = null; programs = null; hardware = null; virtualisation = null; } x)'])
     found = []
-    if isinstance(groups, dict) and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_-]*', hint):
+    aliases = [hint]
+    if isinstance(meta, dict) and isinstance(meta.get('mainProgram'), str):
+        aliases.append(meta['mainProgram'])
+    aliases = [value for value in dict.fromkeys(aliases)
+               if re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_-]*', value)]
+    normalize = lambda value: re.sub(r'[-_]', '', value).lower()
+    candidates = []
+    if isinstance(groups, dict):
         for group in ('services', 'programs', 'hardware', 'virtualisation'):
-            if hint not in groups.get(group, []): continue
-            path = f'{group}.{hint}.enable'
-            opt, error = nix_json(['nix', 'eval', '--json',
-                f'/etc/nixos#nixosConfigurations.sona.options.{path}', '--apply',
-                'x: { description = x.description; type = x.type.name; }'])
-            if isinstance(opt, dict) and opt.get('type') == 'bool':
-                found.append({'path': path, 'description': opt.get('description', '')})
-            elif error: option_error = error
+            entries = groups.get(group, [])
+            if not isinstance(entries, list): continue
+            for alias in aliases:
+                for entry in entries:
+                    if not isinstance(entry, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_-]*', entry): continue
+                    if entry == alias:
+                        reason = f'dokładna nazwa {alias}'
+                    elif len(normalize(alias)) >= 4 and normalize(entry) == normalize(alias):
+                        reason = f'nazwa podobna do {alias}'
+                    else:
+                        continue
+                    candidate = (group, entry, reason)
+                    if not any((g, e) == (group, entry) for g, e, _ in candidates): candidates.append(candidate)
+    if len(candidates) > 12:
+        candidates = candidates[:12]
+        option_error = 'Znaleziono więcej niż 12 możliwych opcji; pokazano pierwsze 12.'
+    for group, entry, reason in candidates:
+        path = f'{group}.{entry}.enable'
+        opt, error = nix_json(['nix', 'eval', '--json',
+            f'/etc/nixos#nixosConfigurations.sona.options.{path}', '--apply',
+            'x: { description = x.description; type = x.type.name; }'])
+        if isinstance(opt, dict) and opt.get('type') == 'bool':
+            found.append({'path': path, 'description': opt.get('description', ''), 'reason': reason})
+        elif error: option_error = 'Niektórych dopasowanych opcji nie udało się sprawdzić; mogą nie mieć opcji enable.'
     hints = []
     if isinstance(meta, dict) and isinstance(meta.get('position'), str):
         path = meta['position'].rsplit(':', 1)[0]
@@ -245,11 +268,11 @@ def inspect_package(reference):
     return meta, meta_error, found, option_error, hints
 
 
-def smart_install(reference):
+def inspect_report(reference):
     try:
-        hint = package_name(reference)
+        package_name(reference)
     except (ValueError, argparse.ArgumentTypeError) as exc:
-        print(str(exc), file=sys.stderr); return 1
+        print(str(exc), file=sys.stderr); return None
     print(f'Sprawdzam metadane pakietu {reference} i opcje NixOS...', flush=True)
     meta, meta_error, options, option_error, hints = inspect_package(reference)
     if meta_error:
@@ -258,14 +281,23 @@ def smart_install(reference):
         if meta.get('description'): print(f'Opis: {meta["description"]}')
         if meta.get('homepage'): print(f'Strona projektu: {meta["homepage"]}')
         if meta.get('position'): print(f'Przepis Nix: {meta["position"]}')
+        if meta.get('mainProgram'): print(f'Główny program: {meta["mainProgram"]}')
     for line in hints: print(f'Wskazówka z przepisu: {line}')
     if option_error:
         print(f'Nie udało się w pełni sprawdzić opcji systemowych: {option_error}', file=sys.stderr)
     if options:
-        for i, opt in enumerate(options, 1): print(f'{i}. {opt["path"]}: {opt["description"]}')
-        print('Zgodność nazw nie dowodzi związku z pakietem ani kompletności konfiguracji. Opcja używa pakietu z konfiguracji NixOS, niekoniecznie podanego źródła.')
+        for i, opt in enumerate(options, 1):
+            reason = opt.get('reason')
+            print(f'{i}. {opt["path"]}: {opt["description"]}' + (f' ({reason})' if reason else ''))
+        print('Dopasowanie nie dowodzi związku z pakietem ani kompletności konfiguracji. Opcja używa pakietu z konfiguracji NixOS, niekoniecznie podanego źródła.')
     else:
-        print('Nie znaleziono dokładnie pasującej opcji. To nie dowodzi, że konfiguracja systemu jest zbędna.')
+        print('Nie znaleziono pasującej opcji. To nie dowodzi, że konfiguracja systemu jest zbędna.')
+    return options
+
+
+def smart_install(reference):
+    options = inspect_report(reference)
+    if options is None: return 1
     print('Wybierz P, aby zainstalować w profilu, numer opcji, aby przygotować zmianę systemu, albo A, aby anulować.', flush=True)
     try: choice = input('Wybór: ').strip().upper()
     except EOFError:
@@ -309,6 +341,7 @@ def main():
     system.add_argument('action', choices=['plan', 'upgrade-plan'])
     system.add_argument('package', nargs='?', choices=['fenrir', 'espeakup'])
     smart = sub.add_parser('smart', help='sprawdź pakiet i opcje systemu'); smart.add_argument('package')
+    inspect = sub.add_parser('inspect', help='sprawdź pakiet bez instalowania'); inspect.add_argument('package')
     s = sub.add_parser('search', help='wyszukaj w nixpkgs'); s.add_argument('query')
     sub.add_parser('upgrade-all', help='zaktualizuj system i wykryte profile użytkownika')
     sub.add_parser('list', help='wyświetl profil')
@@ -323,6 +356,8 @@ def main():
         return install_packages(a.packages)
     if a.command == 'smart':
         return install_packages([a.package])
+    if a.command == 'inspect':
+        return 0 if inspect_report(a.package) is not None else 1
     if a.command in ('remove', 'purge'):
         if any(x.startswith('-') for x in a.packages): p.error('Nieprawidłowa nazwa pakietu')
         if a.command == 'purge': print('Uwaga: konfiguracja i dane użytkownika pozostają na miejscu.', flush=True)

@@ -55,4 +55,21 @@ class SmartTests(unittest.TestCase):
             self.assertEqual(m.smart_install('foo'), 0)
             system.assert_called_once_with(['foo'], {'foo': ('programs.foo.enable', 'program')})
 
+    def test_main_program_and_normalized_names_are_matched(self):
+        responses = [
+            ({'mainProgram': 'my-daemon', 'position': None}, None),
+            ({'services': ['my_daemon'], 'programs': [], 'hardware': [], 'virtualisation': []}, None),
+            ({'description': 'Example daemon', 'type': 'bool'}, None),
+        ]
+        with patch.object(m, 'nix_json', side_effect=responses):
+            _, _, options, error, _ = m.inspect_package('example-package')
+        self.assertIsNone(error)
+        self.assertEqual(options[0]['path'], 'services.my_daemon.enable')
+        self.assertIn('my-daemon', options[0]['reason'])
+
+    def test_inspection_does_not_install(self):
+        with patch.object(m, 'inspect_package', return_value=({}, None, [], None, [])), patch.object(m, 'run') as run:
+            self.assertEqual(m.inspect_report('hello'), [])
+            run.assert_not_called()
+
 if __name__ == '__main__': unittest.main()

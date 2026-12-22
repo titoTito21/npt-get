@@ -37,8 +37,10 @@ Obsługiwany jest obecnie układ `/etc/nixos#sona` z `imports = [ ./hardware-con
 
 ## Smart install
 
-`npt-get install NAZWA` sprawdza pakiety pojedynczo, także kiedy podasz kilka nazw lub pełne odwołanie do flake. `npt-get smart NAZWA` sprawdza jeden pakiet. Program próbuje odczytać metadane i przepis Nix, a także wyszukuje dokładnie pasujące opcje `enable` w gałęziach `services`, `programs`, `hardware` i `virtualisation`. Fragmenty przepisu są wskazówkami, nie analizą całego kodu źródłowego aplikacji.
+`npt-get install NAZWA` sprawdza pakiety pojedynczo, także kiedy podasz kilka nazw lub pełne odwołanie do flake. `npt-get smart NAZWA` sprawdza jeden pakiet. Program próbuje odczytać metadane i przepis Nix, a także wyszukuje opcje `enable` pasujące do nazwy pakietu lub głównego programu, także przy różnicach w wielkości liter, myślnikach i podkreśleniach w gałęziach `services`, `programs`, `hardware` i `virtualisation`. Fragmenty przepisu są wskazówkami, nie analizą całego kodu źródłowego aplikacji.
 
 Wybierz `P`, by zainstalować w profilu, numer opcji, by przygotować zmianę systemu, lub `A`, by anulować. Włączenie opcji korzysta z pakietu ustawionego w konfiguracji NixOS, który może pochodzić z innego źródła niż wskazane odwołanie. Instalacja systemowa wymaga zbudowania systemu i osobnego potwierdzenia `TAK`. Jeśli instalujesz kilka pakietów, wcześniejsze kroki mogą zostać wykonane przed anulowaniem kolejnego.
 
 Zgodność nazw nie gwarantuje prawidłowej lub kompletnej konfiguracji. Opcje o innych nazwach i dodatkowe ustawienia mogą wymagać ręcznej konfiguracji. Nie każdy pakiet udostępnia metadane. Wyszukiwanie opcji systemowych obsługuje obecnie `/etc/nixos#sona`. W przypadku Fenrir i espeakup program kieruje do ręcznego sprawdzenia dostępności.
+
+`npt-get inspect NAZWA` pokazuje metadane i możliwe opcje bez instalacji lub zmian w konfiguracji. Dopasowanie jest wskazówką i nie zastępuje sprawdzenia dokumentacji pakietu.
