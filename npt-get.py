@@ -106,6 +106,85 @@ def upgrade_all():
     return 1 if failed else 0
 
 
+# Each mapping enables an existing NixOS module. Never infer service settings
+# from a package name: installing a package alone does not configure a service.
+SYSTEM_RECIPES = {
+    'openssh': ('services.openssh.enable', 'serwer SSH i dostęp zdalny'),
+    'cups': ('services.printing.enable', 'usługa drukowania CUPS'),
+}
+MANAGED_HEADER = '# Plik zarządzany przez npt-get. Nie edytuj ręcznie.\n'
+
+
+def system_install(names):
+    source = Path('/etc/nixos')
+    config = source / 'configuration.nix'
+    module = source / 'npt-get-services.nix'
+    if not (source / 'flake.nix').is_file() or not config.is_file():
+        print('Wymagana jest konfiguracja /etc/nixos z flake i configuration.nix.', file=sys.stderr); return 1
+    if config.is_symlink() or module.is_symlink():
+        print('Dowiązania konfiguracji nie są obsługiwane.', file=sys.stderr); return 1
+    original = digest_tree(source)
+    original_config = config.read_text()
+    import_line = 'imports = [ ./hardware-configuration.nix'
+    module_import = './npt-get-services.nix'
+    if module.exists():
+        current = module.read_text()
+        lines = current.splitlines()
+        allowed = {f'  {option} = true;' for option, _ in SYSTEM_RECIPES.values()}
+        if len(lines) < 3 or lines[0] != MANAGED_HEADER.strip() or lines[1] != '{ ... }: {' or lines[-1] != '}' or any(line not in allowed for line in lines[2:-1]):
+            print('Istniejący plik npt-get-services.nix nie jest obsługiwany. Przerwano.', file=sys.stderr); return 1
+        enabled = {line.strip().split(' = ')[0] for line in lines[2:-1]}
+        if module_import not in original_config:
+            print('Istniejący moduł nie jest importowany. Przerwano.', file=sys.stderr); return 1
+        next_config = original_config
+    else:
+        if module_import in original_config or original_config.count(import_line) != 1:
+            print('Nie rozpoznano sposobu importowania modułów w configuration.nix. Przerwano.', file=sys.stderr); return 1
+        next_config = original_config.replace(import_line, import_line + ' ' + module_import, 1)
+        enabled = set()
+    selected = {SYSTEM_RECIPES[name][0] for name in names}
+    if selected <= enabled:
+        print('Wybrane przepisy są już w konfiguracji npt-get.'); return 0
+    enabled |= selected
+    new_module = MANAGED_HEADER + '{ ... }: {\n' + ''.join(f'  {option} = true;\n' for option in sorted(enabled)) + '}\n'
+    state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'npt-get'
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    folder = Path(tempfile.mkdtemp(prefix='install-', dir=state))
+    staged = folder / 'nixos'
+    shutil.copytree(source, staged, symlinks=True)
+    if digest_tree(staged) != original or digest_tree(source) != original:
+        print('Konfiguracja zmieniła się podczas kopiowania. Przerwano.', file=sys.stderr); return 1
+    (staged / 'configuration.nix').write_text(next_config)
+    (staged / 'npt-get-services.nix').write_text(new_module)
+    for name in names:
+        print(f'{name}: zostanie włączona {SYSTEM_RECIPES[name][1]}.', flush=True)
+    print(f'Projekt konfiguracji: {staged}. Buduję system przed zastosowaniem.', flush=True)
+    code = run(['nix', 'build', '--no-link', str(staged) + '#nixosConfigurations.sona.config.system.build.toplevel'])
+    if code: return code
+    print('Zmiany w konfiguracji:', flush=True)
+    code = run(['diff', '-u', str(config), str(staged / 'configuration.nix')])
+    if code not in (0, 1): return code
+    print(new_module, flush=True)
+    print('Zastosowanie zmieni /etc/nixos i uruchomi nixos-rebuild switch; może zmienić uruchomione usługi i sesję.', flush=True)
+    try:
+        answer = input('Czy zastosować zmiany systemowe? Wpisz TAK: ')
+    except EOFError:
+        print('Nie otrzymano potwierdzenia. Niczego nie zastosowano.'); return 1
+    if answer != 'TAK':
+        print('Anulowano. Niczego nie zastosowano.'); return 1
+    if digest_tree(source) != original:
+        print('Konfiguracja systemu zmieniła się od przygotowania. Przerwano.', file=sys.stderr); return 1
+    code = run(['sudo', 'install', '-m', '0644', str(staged / 'npt-get-services.nix'), str(module)])
+    if code: return code
+    if next_config != original_config:
+        code = run(['sudo', 'install', '-m', '0644', str(staged / 'configuration.nix'), str(config)])
+        if code:
+            print('Nie udało się zmienić configuration.nix; plik modułu pozostał w /etc/nixos.', file=sys.stderr); return code
+    code = run(['sudo', 'nixos-rebuild', 'switch', '--flake', '/etc/nixos#sona'])
+    if code: print('Przełączenie nie powiodło się; pliki konfiguracji pozostały zmienione.', file=sys.stderr)
+    return code
+
+
 def main():
     p = argparse.ArgumentParser(prog='npt-get', description='Pakiety Nix w profilu użytkownika')
     sub = p.add_subparsers(dest='command', required=True)
@@ -126,6 +205,13 @@ def main():
     svc.add_argument('unit')
     a = p.parse_args()
     if a.command in ('install', 'add'):
+        system_names = [x for x in a.packages if x in SYSTEM_RECIPES]
+        if any(x in ('fenrir', 'espeakup') for x in a.packages):
+            print('Fenrir i espeakup wymagają sprawdzenia konfiguracji dostępności. Użyj npt-get system plan NAZWA.', file=sys.stderr); return 1
+        if system_names:
+            if len(system_names) != len(a.packages):
+                print('Instaluj pakiety systemowe i pakiety profilu osobno.', file=sys.stderr); return 1
+            return system_install(system_names)
         return run(['nix', 'profile', 'add', *[package(x) for x in a.packages]])
     if a.command in ('remove', 'purge'):
         if any(x.startswith('-') for x in a.packages): p.error('Nieprawidłowa nazwa pakietu')

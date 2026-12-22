@@ -6,7 +6,7 @@ Przykłady: `npt-get search firefox`, `npt-get install firefox`, `npt-get list`,
 
 Instalacja używa nixpkgs lub jawnego odwołania do flake, np. `nixpkgs#hello`. Nix sam zarządza zależnościami. Aktualizacja obejmuje pakiety z informacją o źródle; pakiety dodane jako lokalna ścieżka mogą nie mieć możliwości aktualizacji. `purge` usuwa pakiet z profilu, ale nie usuwa danych ani konfiguracji.
 
-`npt-get config NAZWA` otwiera istniejący plik `~/.config/NAZWA` w edytorze wskazanym przez EDITOR. `npt-get service status NAZWA.service` pokazuje stan usługi użytkownika. `enable` i `disable` zmieniają jej automatyczne uruchamianie, lecz jej nie uruchamiają ani nie zatrzymują. Narzędzie nie konfiguruje usług automatycznie i nie zarządza usługami systemowymi.
+`npt-get config NAZWA` otwiera istniejący plik `~/.config/NAZWA` w edytorze wskazanym przez EDITOR. `npt-get service status NAZWA.service` pokazuje stan usługi użytkownika. `enable` i `disable` zmieniają jej automatyczne uruchamianie, lecz jej nie uruchamiają ani nie zatrzymują. Dla wybranych pakietów `install` potrafi przygotować konfigurację usług systemowych.
 
 Pythonowe biblioteki Nix mogą wymagać osobnego środowiska `python.withPackages`; sama instalacja biblioteki do profilu nie gwarantuje jej dostępności w interpreterze.
 
@@ -28,3 +28,9 @@ npt-get --help
 Skrypt dodaje program do profilu bieżącego użytkownika; nie zmienia konfiguracji NixOS. Alternatywnie w katalogu repozytorium uruchom `nix profile add path:.`.
 
 Uwaga: `upgrade-all` jest eksperymentalne i obecnie zakłada konfigurację `/etc/nixos#sona`. Nie korzystaj z niego na innej konfiguracji. Przed zastosowaniem zmian sprawdź różnice i wpływ na usługi, zwłaszcza czytnik ekranu. Pozostałe polecenia profilu nie wymagają tej konfiguracji.
+
+## Instalacja pakietów wymagających usług systemowych
+
+`npt-get install openssh` oraz `npt-get install cups` przygotowują konfigurację NixOS, budują ją i pokazują zmiany. OpenSSH włącza zdalny dostęp przez SSH. Dopiero po wpisaniu `TAK` program zapisuje konfigurację w `/etc/nixos` i wykonuje `nixos-rebuild switch`. Wymagane są uprawnienia sudo. Przełączenie może zmienić działające usługi lub sesję. Jeśli zawiedzie po zapisaniu plików, pozostają one zmienione.
+
+Obsługiwany jest obecnie układ `/etc/nixos#sona` z `imports = [ ./hardware-configuration.nix ... ]`. Plik `npt-get-services.nix` jest zarządzany przez program; zmienionego ręcznie pliku program nie nadpisze. Fenrir i espeakup wymagają ręcznego sprawdzenia konfiguracji dostępności; `npt-get system plan fenrir` i `npt-get system plan espeakup` pomagają ją sprawdzić. Przepisów nie ma jeszcze dla innych pakietów systemowych. Zwykłe pakiety są instalowane do profilu użytkownika. Nie wszystkie zachowania apt-get są dostępne.
