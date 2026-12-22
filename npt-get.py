@@ -133,7 +133,7 @@ def system_install(names, detected_options=None):
     if module.exists():
         current = module.read_text()
         lines = current.splitlines()
-        allowed_line = re.compile(r'  services\.[A-Za-z0-9_-]+\.enable = true;')
+        allowed_line = re.compile(r'  (?:services|programs|hardware|virtualisation)\.[A-Za-z0-9_-]+\.enable = true;')
         if len(lines) < 3 or lines[0] != MANAGED_HEADER.strip() or lines[1] != '{ ... }: {' or lines[-1] != '}' or any(not allowed_line.fullmatch(line) for line in lines[2:-1]):
             print('Istniejący plik npt-get-services.nix nie jest obsługiwany. Przerwano.', file=sys.stderr); return 1
         enabled = {line.strip().split(' = ')[0] for line in lines[2:-1]}
@@ -146,7 +146,7 @@ def system_install(names, detected_options=None):
         next_config = original_config.replace(import_line, import_line + ' ' + module_import, 1)
         enabled = set()
     selected = {recipes[name][0] for name in names}
-    if any(not re.fullmatch(r'services\.[A-Za-z0-9_-]+\.enable', option) for option in selected):
+    if any(not re.fullmatch(r'(?:services|programs|hardware|virtualisation)\.[A-Za-z0-9_-]+\.enable', option) for option in selected):
         print('Nieprawidłowa opcja usługi.', file=sys.stderr); return 1
     if selected <= enabled:
         print('Wybrane przepisy są już w konfiguracji npt-get.'); return 0
@@ -200,19 +200,35 @@ def nix_json(args):
         return None, str(exc)
 
 
-def inspect_package(name):
-    """Return hints, never a proof that a package needs a system service."""
-    meta, meta_error = nix_json(['nix', 'eval', '--json', f'nixpkgs#{name}.meta', '--apply',
+def package_name(reference):
+    """Use a flake's attribute as a search hint, never as a Nix expression."""
+    ref = package(reference)
+    attribute = ref.rsplit('#', 1)[-1]
+    if not attribute or any(c in attribute for c in ('\n', '\r', '\0')):
+        raise ValueError('Nieprawidłowa nazwa pakietu')
+    return attribute.rsplit('.', 1)[-1]
+
+
+def inspect_package(reference):
+    """Inspect metadata and exact-name NixOS options; results are only hints."""
+    ref = package(reference)
+    hint = package_name(reference)
+    meta, meta_error = nix_json(['nix', 'eval', '--json', f'{ref}.meta', '--apply',
         'm: { description = m.description or null; homepage = m.homepage or null; position = m.position or null; }'])
-    services, service_error = nix_json(['nix', 'eval', '--json',
-        '/etc/nixos#nixosConfigurations.sona.options.services', '--apply', 'builtins.attrNames'])
-    found = None
-    if services is not None and name in services:
-        opt, error = nix_json(['nix', 'eval', '--json',
-            f'/etc/nixos#nixosConfigurations.sona.options.services.{name}.enable', '--apply',
-            'x: { description = x.description; type = x.type.name; }'])
-        if opt and opt.get('type') == 'bool': found = opt
-        elif error: service_error = error
+    groups, option_error = nix_json(['nix', 'eval', '--json',
+        '/etc/nixos#nixosConfigurations.sona.options', '--apply',
+        'x: builtins.mapAttrs (_: builtins.attrNames) (builtins.intersectAttrs { services = null; programs = null; hardware = null; virtualisation = null; } x)'])
+    found = []
+    if isinstance(groups, dict) and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_-]*', hint):
+        for group in ('services', 'programs', 'hardware', 'virtualisation'):
+            if hint not in groups.get(group, []): continue
+            path = f'{group}.{hint}.enable'
+            opt, error = nix_json(['nix', 'eval', '--json',
+                f'/etc/nixos#nixosConfigurations.sona.options.{path}', '--apply',
+                'x: { description = x.description; type = x.type.name; }'])
+            if isinstance(opt, dict) and opt.get('type') == 'bool':
+                found.append({'path': path, 'description': opt.get('description', '')})
+            elif error: option_error = error
     hints = []
     if isinstance(meta, dict) and isinstance(meta.get('position'), str):
         path = meta['position'].rsplit(':', 1)[0]
@@ -226,36 +242,61 @@ def inspect_package(name):
                             if len(hints) == 5: break
             except OSError:
                 pass
-    return meta, meta_error, found, service_error, hints
+    return meta, meta_error, found, option_error, hints
 
 
-def smart_install(name):
-    if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_-]*', name):
-        print('Smart install obsługuje pojedynczą prostą nazwę z nixpkgs.', file=sys.stderr); return 1
-    print(f'Sprawdzam metadane pakietu {name} i opcje NixOS...', flush=True)
-    meta, meta_error, option, service_error, hints = inspect_package(name)
+def smart_install(reference):
+    try:
+        hint = package_name(reference)
+    except (ValueError, argparse.ArgumentTypeError) as exc:
+        print(str(exc), file=sys.stderr); return 1
+    print(f'Sprawdzam metadane pakietu {reference} i opcje NixOS...', flush=True)
+    meta, meta_error, options, option_error, hints = inspect_package(reference)
     if meta_error:
         print(f'Nie udało się odczytać metadanych: {meta_error}', file=sys.stderr)
     if isinstance(meta, dict):
         if meta.get('description'): print(f'Opis: {meta["description"]}')
-        if meta.get('homepage'): print(f'Dokumentacja: {meta["homepage"]}')
+        if meta.get('homepage'): print(f'Strona projektu: {meta["homepage"]}')
         if meta.get('position'): print(f'Przepis Nix: {meta["position"]}')
-    for hint in hints: print(f'Wskazówka z przepisu: {hint}')
-    if service_error:
-        print(f'Nie udało się sprawdzić opcji systemowych: {service_error}', file=sys.stderr)
-    if option:
-        print(f'Znaleziono opcję services.{name}.enable: {option.get("description", "")}')
-        print('Zgodność nazw nie dowodzi, że opcja odpowiada temu pakietowi ani że wystarczy sama opcja.')
+    for line in hints: print(f'Wskazówka z przepisu: {line}')
+    if option_error:
+        print(f'Nie udało się w pełni sprawdzić opcji systemowych: {option_error}', file=sys.stderr)
+    if options:
+        for i, opt in enumerate(options, 1): print(f'{i}. {opt["path"]}: {opt["description"]}')
+        print('Zgodność nazw nie dowodzi związku z pakietem ani kompletności konfiguracji. Opcja używa pakietu z konfiguracji NixOS, niekoniecznie podanego źródła.')
     else:
-        print('Nie znaleziono pasującej opcji usługi lub nie udało się jej sprawdzić. To nie dowodzi, że konfiguracja systemu jest zbędna.')
-    print('Wybierz P, aby zainstalować pakiet w profilu, S, aby przygotować znalezioną opcję systemową, albo A, aby anulować.', flush=True)
+        print('Nie znaleziono dokładnie pasującej opcji. To nie dowodzi, że konfiguracja systemu jest zbędna.')
+    print('Wybierz P, aby zainstalować w profilu, numer opcji, aby przygotować zmianę systemu, albo A, aby anulować.', flush=True)
     try: choice = input('Wybór: ').strip().upper()
     except EOFError:
         print('Brak odpowiedzi. Anulowano.'); return 1
-    if choice == 'P': return run(['nix', 'profile', 'add', package(name)])
-    if choice == 'S' and option:
-        return system_install([name], {name: (f'services.{name}.enable', option.get('description', name))})
+    if choice == 'P': return run(['nix', 'profile', 'add', package(reference)])
+    if choice.isascii() and choice.isdigit() and 1 <= int(choice) <= len(options):
+        opt = options[int(choice) - 1]
+        return system_install([reference], {reference: (opt['path'], opt['description'])})
     print('Anulowano.'); return 1
+
+
+def install_packages(references):
+    for ref in references:
+        try: hint = package_name(ref)
+        except (ValueError, argparse.ArgumentTypeError) as exc:
+            print(str(exc), file=sys.stderr); return 1
+        if hint in ('fenrir', 'espeakup'):
+            print(f'{hint} wymaga sprawdzenia dostępności. Użyj npt-get system plan {hint}.', file=sys.stderr); return 1
+    for ref in references:
+        hint = package_name(ref)
+        # Built-in mappings only apply to unqualified nixpkgs references.
+        is_nixpkgs = ref == hint or ref == 'nixpkgs#' + hint
+        if is_nixpkgs and hint in SYSTEM_RECIPES:
+            code = system_install([hint])
+        else:
+            code = smart_install(ref)
+        if code:
+            if len(references) > 1:
+                print('Przerwano. Pakiety z wcześniejszych kroków mogą już być zainstalowane.', file=sys.stderr)
+            return code
+    return 0
 
 
 def main():
@@ -279,21 +320,9 @@ def main():
     svc.add_argument('unit')
     a = p.parse_args()
     if a.command in ('install', 'add'):
-        system_names = [x for x in a.packages if x in SYSTEM_RECIPES]
-        if any(x in ('fenrir', 'espeakup') for x in a.packages):
-            print('Fenrir i espeakup wymagają sprawdzenia konfiguracji dostępności. Użyj npt-get system plan NAZWA.', file=sys.stderr); return 1
-        if system_names:
-            if len(system_names) != len(a.packages):
-                print('Instaluj pakiety systemowe i pakiety profilu osobno.', file=sys.stderr); return 1
-            return system_install(system_names)
-        if len(a.packages) == 1 and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_-]*', a.packages[0]):
-            return smart_install(a.packages[0])
-        return run(['nix', 'profile', 'add', *[package(x) for x in a.packages]])
+        return install_packages(a.packages)
     if a.command == 'smart':
-        if a.package in SYSTEM_RECIPES: return system_install([a.package])
-        if a.package in ('fenrir', 'espeakup'):
-            print('Ten pakiet wymaga sprawdzenia dostępności. Użyj npt-get system plan NAZWA.', file=sys.stderr); return 1
-        return smart_install(a.package)
+        return install_packages([a.package])
     if a.command in ('remove', 'purge'):
         if any(x.startswith('-') for x in a.packages): p.error('Nieprawidłowa nazwa pakietu')
         if a.command == 'purge': print('Uwaga: konfiguracja i dane użytkownika pozostają na miejscu.', flush=True)

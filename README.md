@@ -37,6 +37,8 @@ Obsługiwany jest obecnie układ `/etc/nixos#sona` z `imports = [ ./hardware-con
 
 ## Smart install
 
-`npt-get install NAZWA` dla pojedynczej prostej nazwy oraz `npt-get smart NAZWA` sprawdzają opis, stronę i przepis Nix pakietu oraz szukają dokładnej nazwy `services.NAZWA.enable` w opcjach NixOS. Wypisywane fragmenty przepisu są wskazówkami, nie analizą całego kodu źródłowego programu. Wybierz `P`, by zainstalować w profilu, `S`, by przygotować wykrytą usługę, lub `A`, by anulować. Instalacja systemowa nadal wymaga zbudowania systemu i osobnego potwierdzenia `TAK`.
+`npt-get install NAZWA` sprawdza pakiety pojedynczo, także kiedy podasz kilka nazw lub pełne odwołanie do flake. `npt-get smart NAZWA` sprawdza jeden pakiet. Program próbuje odczytać metadane i przepis Nix, a także wyszukuje dokładnie pasujące opcje `enable` w gałęziach `services`, `programs`, `hardware` i `virtualisation`. Fragmenty przepisu są wskazówkami, nie analizą całego kodu źródłowego aplikacji.
 
-Zgodność nazw nie gwarantuje prawidłowej konfiguracji. Brak wyniku nie oznacza, że pakiet nie wymaga konfiguracji. Wyszukiwanie opcji systemowych obsługuje obecnie `/etc/nixos#sona`. W przypadku Fenrir i espeakup program kieruje do ręcznego sprawdzenia dostępności. Nazwy flake i instalacja wielu pakietów działają bez tego sprawdzenia.
+Wybierz `P`, by zainstalować w profilu, numer opcji, by przygotować zmianę systemu, lub `A`, by anulować. Włączenie opcji korzysta z pakietu ustawionego w konfiguracji NixOS, który może pochodzić z innego źródła niż wskazane odwołanie. Instalacja systemowa wymaga zbudowania systemu i osobnego potwierdzenia `TAK`. Jeśli instalujesz kilka pakietów, wcześniejsze kroki mogą zostać wykonane przed anulowaniem kolejnego.
+
+Zgodność nazw nie gwarantuje prawidłowej lub kompletnej konfiguracji. Opcje o innych nazwach i dodatkowe ustawienia mogą wymagać ręcznej konfiguracji. Nie każdy pakiet udostępnia metadane. Wyszukiwanie opcji systemowych obsługuje obecnie `/etc/nixos#sona`. W przypadku Fenrir i espeakup program kieruje do ręcznego sprawdzenia dostępności.
