@@ -103,12 +103,22 @@ def main():
     if (source / 'meson.build').is_file():
         code = run(['meson', 'setup', 'build', '--prefix', '/usr'])
         return code or run(['meson', 'compile', '-C', 'build'])
+    if not (source / 'configure').is_file() and any((source / name).is_file() for name in ('configure.ac', 'configure.in')):
+        code = run(['autoreconf', '--install', '--force'])
+        if code: return code
+        if not (source / 'configure').is_file():
+            print('Autoreconf did not generate a configure script.', file=sys.stderr)
+            return 1
     if (source / 'configure').is_file():
         code = run(['sh', './configure', '--prefix=/usr'])
         return code or run(['make'])
-    if (source / 'Makefile').is_file() or (source / 'makefile').is_file():
+    if any((source / name).is_file() for name in ('Makefile', 'makefile', 'GNUmakefile')):
         return run(['make'])
-    print('No supported build system found (CMake, Meson, configure or Makefile).', file=sys.stderr)
+    lang = env.get('LC_ALL') or env.get('LC_MESSAGES') or env.get('LANG', '')
+    if lang.lower().split('.')[0].split('_')[0].split('@')[0] == 'pl':
+        print('Nie znaleziono plików budowania projektu. Potrzebny jest meson.build, CMakeLists.txt, configure.ac lub Makefile.', file=sys.stderr)
+    else:
+        print('No project build files found. A meson.build, CMakeLists.txt, configure.ac or Makefile is needed.', file=sys.stderr)
     return 1
 
 

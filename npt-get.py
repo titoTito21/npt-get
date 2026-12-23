@@ -45,6 +45,7 @@ def detected_dependencies(source_dir):
 
 def source_build_command(root, helper):
     packages = ['python3', 'gnumake', 'cmake', 'meson', 'ninja', 'pkg-config', 'stdenv.cc',
+                'autoconf', 'automake', 'libtool', 'm4', 'gettext',
                 'emacs-nox', 'texinfo', 'pacman', 'patchelf', 'fakeroot', 'file', 'binutils', 'libarchive', 'zstd']
     return ['nix', 'shell', *('nixpkgs#' + p for p in packages), '--command', 'python3', helper, str(root)]
 

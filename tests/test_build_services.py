@@ -21,6 +21,11 @@ class NewFeaturesTests(unittest.TestCase):
         with patch.dict(os.environ, {'LANG': 'pt_BR.UTF-8'}, clear=True):
             self.assertFalse(m.polish())
 
+    def test_build_environment_includes_build_tools(self):
+        command = m.source_build_command(Path('/tmp/build'), '/helper')
+        for tool in ('meson', 'gnumake', 'autoconf', 'automake', 'libtool', 'm4'):
+            self.assertIn('nixpkgs#' + tool, command)
+
     def test_local_project_uses_generic_builder(self):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / 'project'
