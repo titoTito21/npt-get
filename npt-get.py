@@ -119,6 +119,7 @@ def build_package(source, build_deps=None, source_kind="github"):
             print(tr('Nieprawidłowa nazwa zależności: ', 'Invalid dependency name: ') + dep, file=sys.stderr); return 1
     detected = detected_dependencies(root / 'source')
     dep_paths = []
+    unresolved = []
     for dep in dict.fromkeys(build_deps + detected):
         explicit = dep in build_deps
         print(tr(f'Sprawdzam zależność: {dep}', f'Checking dependency: {dep}'), flush=True)
@@ -133,6 +134,7 @@ def build_package(source, build_deps=None, source_kind="github"):
             if explicit:
                 print(result.stderr, file=sys.stderr); return result.returncode
             print(tr(f'Nie znaleziono {dep} pod tą nazwą w nixpkgs. Może być potrzebna inna nazwa.', f'{dep} was not found under that name in nixpkgs. It may have a different name.'), file=sys.stderr)
+            unresolved.append(dep)
             continue
         for path in result.stdout.splitlines():
             if path.startswith('/nix/store/') and path not in dep_paths: dep_paths.append(path)
@@ -146,6 +148,13 @@ def build_package(source, build_deps=None, source_kind="github"):
                 print(dev.stderr, file=sys.stderr); return dev.returncode
             for path in dev.stdout.splitlines():
                 if path.startswith('/nix/store/') and path not in dep_paths: dep_paths.append(path)
+    if (root / 'source/PKGBUILD').is_file():
+        if not (root / 'source/.SRCINFO').is_file():
+            print(tr('Brak .SRCINFO: nie można sprawdzić zależności pakietu AUR.', 'Missing .SRCINFO: cannot inspect AUR dependencies.'), file=sys.stderr)
+            return 1
+        if unresolved:
+            print(tr('Przerwano: npt-get nie potrafi jeszcze zbudować brakujących zależności AUR.', 'Aborted: npt-get cannot yet build missing AUR dependencies.'), file=sys.stderr)
+            return 1
     (root / 'dependencies').write_text('\n'.join(dep_paths))
     helper = os.environ.get('NPT_GET_SOURCE_BUILDER', str(Path(__file__).resolve().with_name('source_build.py')))
     print(tr(f'Źródła i wynik budowania: {root}', f'Source and build output: {root}'), flush=True)

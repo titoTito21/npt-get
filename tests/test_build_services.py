@@ -63,6 +63,17 @@ class NewFeaturesTests(unittest.TestCase):
             (source / 'CMakeLists.txt').write_text('find_package(ZLIB REQUIRED)\n')
             self.assertEqual(m.detected_dependencies(source), ['zlib', 'ZLIB'])
 
+    def test_aur_build_stops_on_unresolved_dependency(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / 'project'
+            source.mkdir()
+            (source / 'PKGBUILD').write_text('pkgname=example\n')
+            (source / '.SRCINFO').write_text('depends = missing-aur-dep\n')
+            failed = unittest.mock.Mock(returncode=1, stderr='not found', stdout='')
+            with patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m.subprocess, 'run', return_value=failed), patch.object(m, 'run') as run:
+                self.assertEqual(m.build_package(str(source)), 1)
+                run.assert_not_called()
+
     def test_services_do_not_start_or_stop(self):
         with patch.object(m, 'run', return_value=0) as run:
             self.assertEqual(m.configure_user_services(['one.service'], ['two.service']), 0)
