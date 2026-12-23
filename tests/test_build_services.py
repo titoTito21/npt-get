@@ -39,9 +39,19 @@ class NewFeaturesTests(unittest.TestCase):
     def test_search_requires_selection(self):
         data = json.dumps({'items': [{'full_name': 'owner/example', 'html_url': 'https://github.com/owner/example'}]}).encode()
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m.urllib.request, 'urlopen', return_value=io.BytesIO(data)), patch('builtins.input', side_effect=['1', 'n']), patch.object(m, 'run', return_value=0) as run:
-            self.assertEqual(m.build_package('example'), 0)
+            self.assertEqual(m.build_package('example', source_kind='github'), 0)
             self.assertEqual(run.call_args_list[0].args[0][:5], ['git', 'clone', '--depth', '1', '--'])
             self.assertEqual(run.call_args_list[1].args[0][:2], ['nix', 'shell'])
+
+    def test_default_search_includes_aur(self):
+        responses = [
+            io.BytesIO(json.dumps({'results': [{'Name': 'demo-aur'}]}).encode()),
+            io.BytesIO(json.dumps({'items': [{'full_name': 'owner/demo', 'html_url': 'https://github.com/owner/demo'}]}).encode()),
+            io.BytesIO(json.dumps([]).encode()),
+        ]
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m.urllib.request, 'urlopen', side_effect=responses), patch('builtins.input', side_effect=['1', 'n']), patch.object(m, 'run', return_value=0) as run:
+            self.assertEqual(m.build_package('demo'), 0)
+            self.assertEqual(run.call_args_list[0].args[0][-2], 'https://aur.archlinux.org/demo-aur.git')
 
     def test_gitlab_and_aur_search(self):
         samples = [
@@ -88,6 +98,29 @@ class NewFeaturesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch.object(m, 'run') as run:
             self.assertEqual(m.build_aur_dependency('demo', Path(folder), '/helper', set(), {'demo': ['/nix/store/abc-demo']}), ['/nix/store/abc-demo'])
             run.assert_not_called()
+
+    def test_converter_builds_a_nix_derivation_without_installing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            archive = Path(folder) / 'example.pkg.tar.zst'
+            archive.write_bytes(b'archive')
+            def fake_run(args):
+                self.assertEqual(args[:3], ['nix', 'build', '--file'])
+                recipe = Path(args[3]).read_text()
+                self.assertIn('pkgs.autoPatchelfHook', recipe)
+                self.assertIn('"zlib"', recipe)
+                Path(args[-1]).symlink_to('/nix/store/example-output')
+                return 0
+            with patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m, 'run', side_effect=fake_run) as run, patch('builtins.input', return_value='n'):
+                self.assertEqual(m.convert_arch_archive(str(archive), ['zlib']), 0)
+                self.assertEqual(run.call_count, 1)
+
+    def test_converter_rejects_invalid_dependency_before_build(self):
+        with tempfile.TemporaryDirectory() as folder:
+            archive = Path(folder) / 'example.pkg.tar.zst'
+            archive.write_bytes(b'archive')
+            with patch.object(m, 'run') as run:
+                self.assertEqual(m.convert_arch_archive(str(archive), ['a;bad']), 1)
+                run.assert_not_called()
 
     def test_services_do_not_start_or_stop(self):
         with patch.object(m, 'run', return_value=0) as run:

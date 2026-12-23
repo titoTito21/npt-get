@@ -115,43 +115,47 @@ def build_aur_dependency(name, parent, helper, active, cache):
         active.remove(name)
 
 
-def build_package(source, build_deps=None, source_kind="github"):
+def build_package(source, build_deps=None, source_kind="auto"):
     """Fetch and build common projects without a package-specific recipe."""
     if source.startswith('-') or not source:
         print(tr('Nieprawidłowe źródło.', 'Invalid source.'), file=sys.stderr); return 1
     display_name = Path(source.rstrip('/')).name.removesuffix('.git')
     local = Path(source).expanduser()
     if not local.exists() and re.fullmatch(r'[A-Za-z0-9_.-]+', source):
-        if source_kind == 'github':
-            url = 'https://api.github.com/search/repositories?' + urllib.parse.urlencode({'q': source + ' in:name', 'per_page': 5})
-        elif source_kind == 'gitlab':
-            url = 'https://gitlab.com/api/v4/projects?' + urllib.parse.urlencode({'search': source, 'simple': 'true', 'per_page': 5})
-        else:
-            url = 'https://aur.archlinux.org/rpc/v5/search/' + urllib.parse.quote(source, safe='')
-        try:
-            req = urllib.request.Request(url, headers={'Accept': 'application/json', 'User-Agent': 'npt-get'})
-            with urllib.request.urlopen(req, timeout=15) as response:
-                data = json.load(response)
-            if source_kind == 'github':
-                items = [(i.get('full_name', ''), i.get('html_url', '')) for i in data.get('items', [])]
-            elif source_kind == 'gitlab':
-                items = [(i.get('path_with_namespace', ''), i.get('web_url', '')) for i in data]
+        sources = ('aur', 'github', 'gitlab') if source_kind == 'auto' else (source_kind,)
+        items = []
+        for kind in sources:
+            if kind == 'github':
+                url = 'https://api.github.com/search/repositories?' + urllib.parse.urlencode({'q': source + ' in:name', 'per_page': 5})
+            elif kind == 'gitlab':
+                url = 'https://gitlab.com/api/v4/projects?' + urllib.parse.urlencode({'search': source, 'simple': 'true', 'per_page': 5})
             else:
-                items = [(i.get('Name', ''), 'https://aur.archlinux.org/packages/' + i.get('Name', '')) for i in data.get('results', [])[:5]]
-        except (OSError, ValueError, TypeError) as exc:
-            print(tr('Nie udało się przeszukać źródła: ', 'Source search failed: ') + str(exc), file=sys.stderr); return 1
+                url = 'https://aur.archlinux.org/rpc/v5/search/' + urllib.parse.quote(source, safe='')
+            try:
+                req = urllib.request.Request(url, headers={'Accept': 'application/json', 'User-Agent': 'npt-get'})
+                with urllib.request.urlopen(req, timeout=15) as response:
+                    data = json.load(response)
+                if kind == 'github':
+                    entries = [(i.get('full_name', ''), i.get('html_url', '')) for i in data.get('items', [])]
+                elif kind == 'gitlab':
+                    entries = [(i.get('path_with_namespace', ''), i.get('web_url', '')) for i in data]
+                else:
+                    entries = [(i.get('Name', ''), 'https://aur.archlinux.org/packages/' + i.get('Name', '')) for i in data.get('results', [])[:5]]
+                items.extend((kind, name, url) for name, url in entries)
+            except (OSError, ValueError, TypeError, AttributeError) as exc:
+                print(tr(f'Nie udało się przeszukać {kind}: {exc}', f'Could not search {kind}: {exc}'), file=sys.stderr)
         if not items:
             print(tr('Nie znaleziono repozytorium.', 'No repository found.'), file=sys.stderr); return 1
-        for i, (name, url) in enumerate(items, 1): print(f'{i}. {name} - {url}')
+        for i, (kind, name, url) in enumerate(items, 1): print(f'{i}. [{kind.upper()}] {name} - {url}')
         try: answer = input(tr('Wybierz numer repozytorium (inne: anuluj): ', 'Choose a repository number (other: cancel): ')).strip()
         except EOFError: return 1
         if not answer.isascii() or not answer.isdigit() or not 1 <= int(answer) <= len(items): return 1
-        name, url = items[int(answer) - 1]
-        if source_kind == 'aur':
+        kind, name, url = items[int(answer) - 1]
+        if kind == 'aur':
             if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.+\-]*', name): return 1
             source = 'https://aur.archlinux.org/' + name + '.git'
         else:
-            host = 'github.com' if source_kind == 'github' else 'gitlab.com'
+            host = 'github.com' if kind == 'github' else 'gitlab.com'
             if not re.fullmatch(r'[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+', name): return 1
             source = 'https://' + host + '/' + name + '.git'
         display_name = name.rsplit('/', 1)[-1]
@@ -267,6 +271,74 @@ def build_package(source, build_deps=None, source_kind="github"):
     if not store_path.startswith('/nix/store/') or '\n' in store_path:
         print(tr('Nieprawidłowa ścieżka wyniku Nix.', 'Invalid Nix store result.'), file=sys.stderr); return 1
     return run(['nix', 'profile', 'add', store_path])
+
+
+def convert_arch_archive(archive, dependencies):
+    """Convert a supported Arch binary archive into a Nix derivation."""
+    path = Path(archive).expanduser().resolve()
+    if not path.is_file() or '.pkg.tar' not in path.name:
+        print(tr('Podaj istniejące archiwum pakietu Arch (.pkg.tar.*).', 'Provide an existing Arch package archive (.pkg.tar.*).'), file=sys.stderr)
+        return 1
+    if any(not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_+-]*', dep) for dep in dependencies):
+        print(tr('Nieprawidłowa nazwa zależności.', 'Invalid dependency name.'), file=sys.stderr)
+        return 1
+    state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'npt-get/conversions'
+    state.mkdir(parents=True, mode=0o700, exist_ok=True)
+    folder = Path(tempfile.mkdtemp(prefix='arch-', dir=state))
+    shutil.copyfile(path, folder / 'source.pkg')
+    inputs = ' '.join('(builtins.getAttr ' + json.dumps(dep) + ' pkgs)' for dep in dict.fromkeys(dependencies))
+    package_name = 'arch-' + (re.sub(r'[^A-Za-z0-9+._-]+', '-', path.name.split('.pkg.tar', 1)[0]).strip('-') or 'package')
+    expression = '''{ pkgs ? import <nixpkgs> {} }:
+pkgs.stdenv.mkDerivation {
+  pname = PACKAGE_NAME;
+  version = "1";
+  src = ./source.pkg;
+  dontUnpack = true;
+  dontConfigure = true;
+  dontBuild = true;
+  nativeBuildInputs = [ pkgs.libarchive pkgs.autoPatchelfHook ];
+  buildInputs = [ pkgs.stdenv.cc.cc.lib pkgs.zlib INPUTS ];
+  installPhase = ''
+    runHook preInstall
+    bsdtar -tf "$src" > "$TMPDIR/entries"
+    while IFS= read -r entry; do
+      case "$entry" in
+        usr|usr/|usr/*|./usr|./usr/|./usr/*|.PKGINFO|./.PKGINFO|.BUILDINFO|./.BUILDINFO|.MTREE|./.MTREE) ;;
+        *) echo "Unsupported archive entry: $entry" >&2; exit 1 ;;
+      esac
+      case "$entry" in */../*|../*|*/..|/\u002a) echo "Unsafe archive entry: $entry" >&2; exit 1 ;; esac
+    done < "$TMPDIR/entries"
+    mkdir -p "$TMPDIR/extract" "$out"
+    bsdtar -xf "$src" -C "$TMPDIR/extract"
+    test -d "$TMPDIR/extract/usr" || { echo "No usr directory in package" >&2; exit 1; }
+    while IFS= read -r -d "" link; do
+      target=$(readlink "$link")
+      case "$target" in /*) echo "Absolute link requires manual conversion: $link" >&2; exit 1 ;; esac
+      resolved=$(realpath -m "$(dirname "$link")/$target")
+      case "$resolved" in "$TMPDIR/extract/usr"/*) ;; *) echo "Link leaves package: $link" >&2; exit 1 ;; esac
+    done < <(find "$TMPDIR/extract/usr" -type l -print0)
+    cp -a "$TMPDIR/extract/usr/." "$out/"
+    runHook postInstall
+  '';
+}
+'''.replace('INPUTS', inputs).replace('PACKAGE_NAME', json.dumps(package_name))
+    recipe = folder / 'package.nix'
+    recipe.write_text(expression)
+    result_link = folder / 'result'
+    print(tr(f'Przepis konwersji: {recipe}', f'Conversion expression: {recipe}'), flush=True)
+    print(tr('Buduję pakiet Nix. Brakujące biblioteki można podać przez --dep.', 'Building the Nix package. Supply missing libraries with --dep.'), flush=True)
+    code = run(['nix', 'build', '--file', str(recipe), '--out-link', str(result_link)])
+    if code: return code
+    if not result_link.is_symlink():
+        print(tr('Nie znaleziono wyniku budowania.', 'Build output was not found.'), file=sys.stderr); return 1
+    output = str(result_link.resolve())
+    print(tr(f'Gotowy pakiet: {output}', f'Converted package: {output}'), flush=True)
+    while True:
+        try: answer = input(tr(f'Czy zainstalować {path.name}? [t/n] ', f'Install {path.name}? [y/n] ')).strip().lower()
+        except EOFError: return 0
+        if answer == 'n': return 0
+        if answer == ('t' if polish() else 'y'): return run(['nix', 'profile', 'add', output])
+
 
 
 def configure_user_services(enable, disable):
@@ -611,7 +683,10 @@ def main():
             q.add_argument('--disable-service', action='append', default=[], metavar='UNIT', help=tr('wyłącz automatyczne uruchamianie usługi użytkownika', 'disable a user service at login'))
     build = sub.add_parser('build', help=tr('zbuduj projekt ze źródeł', 'build a project from source'))
     build.add_argument('source')
-    build.add_argument('--source', dest='source_kind', choices=['github', 'gitlab', 'aur'], default='github', help=tr('źródło wyszukiwania', 'search source'))
+    build.add_argument('--source', dest='source_kind', choices=['auto', 'github', 'gitlab', 'aur'], default='auto', help=tr('źródło wyszukiwania', 'search source'))
+    converter = sub.add_parser('convert-arch', help=tr('konwertuj archiwum pakietu Arch do Nix', 'convert an Arch package archive to Nix'))
+    converter.add_argument('archive')
+    converter.add_argument('--dep', action='append', default=[], metavar='PACKAGE', help=tr('dodaj bibliotekę z nixpkgs', 'add a nixpkgs library'))
     build.add_argument('--build-dep', action='append', default=[], metavar='PACKAGE', help=tr('dodaj zależność z nixpkgs do kompilacji', 'add a nixpkgs build dependency'))
     system = sub.add_parser('system', help=tr('przygotuj zmiany systemowe do przejrzenia', 'prepare system changes for review'))
     system.add_argument('action', choices=['plan', 'upgrade-plan'])
@@ -628,6 +703,8 @@ def main():
     svc.add_argument('action', choices=['status', 'enable', 'disable'])
     svc.add_argument('unit')
     a = p.parse_args()
+    if a.command == 'convert-arch':
+        return convert_arch_archive(a.archive, a.dep)
     if a.command == 'build':
         return build_package(a.source, a.build_dep, a.source_kind)
     if a.command in ('install', 'add'):

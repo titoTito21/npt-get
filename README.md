@@ -47,13 +47,22 @@ npt-get build https://example.com/REPOSITORY.git
 npt-get build ./my-project
 ```
 
-A bare name searches GitHub and asks you to choose a repository. Use `--source gitlab` or `--source aur` to search GitLab.com or the Arch User Repository. The command copies or clones the source into a private build directory, detects CMake, Meson, configure or Make, and runs its build commands. Nix automatically supplies build tools including Meson, Make and Autotools; the project does not need a Nix expression. For an Autotools project with configure.ac or configure.in, npt-get generates the configure script and Makefile when needed. A project still needs its own build files. The path to the source and build output is printed. After a successful build, npt-get asks whether to install the result to the user Nix profile. The project must support staged installation into `DESTDIR`; some projects require manual installation.
+A bare name searches AUR, GitHub and GitLab.com and asks you to choose a result. Use `--source github`, `--source gitlab` or `--source aur` to search just one source. The command copies or clones the source into a private build directory, detects CMake, Meson, configure or Make, and runs its build commands. Nix automatically supplies build tools including Meson, Make and Autotools; the project does not need a Nix expression. For an Autotools project with configure.ac or configure.in, npt-get generates the configure script and Makefile when needed. A project still needs its own build files. The path to the source and build output is printed. After a successful build, npt-get asks whether to install the result to the user Nix profile. The project must support staged installation into `DESTDIR`; some projects require manual installation.
 
 AUR packages use makepkg in a Nix environment, not an Arch system. npt-get attempts to match dependencies in `.SRCINFO` to nixpkgs; If a declared dependency is not found in nixpkgs, npt-get attempts to fetch and build it from AUR, including its dependencies. Cycles and missing dependencies stop the build. makepkg does not verify dependencies against an Arch database. Version constraints, virtual or split packages, differently named dependencies, Arch-specific paths, install scripts and binary compatibility can require manual work. Not every AUR package can be installed correctly on NixOS. Only files under `usr` are considered for profile installation.
 
 npt-get looks for literal dependency declarations in the top-level CMake and Meson files and tries to add packages with matching nixpkgs names to the build environment. You can add a dependency explicitly with `--build-dep PACKAGE`, repeatable for multiple packages. Dependencies are used for the build and are not installed into the user profile.
 
 Projects may need other dependencies or custom build steps. In that case the automatic build can fail and the project instructions must be followed. Build commands execute code from the project; review the source before building.
+
+## Convert an Arch package
+
+```sh
+npt-get convert-arch ./example.pkg.tar.zst
+npt-get convert-arch ./example.pkg.tar.zst --dep openssl
+```
+
+This experimental command builds a Nix derivation from a local Arch binary package archive. It copies files under `usr`, patches supported ELF binaries with Nix libraries and asks before installing the result. Add required nixpkgs libraries with `--dep`; this can be repeated. The build fails if required libraries cannot be resolved. Packages with files outside `usr`, install scripts or links outside the package require manual work. The command does not convert arbitrary PKGBUILD scripts or configure services and cannot guarantee that every Arch package will work on NixOS.
 
 ## Other commands
 
