@@ -28,6 +28,12 @@ def build_package(source):
     """Build a Nix expression or flake, without installing it."""
     if source.startswith('-') or not source:
         print(tr('Nieprawidłowe źródło.', 'Invalid source.'), file=sys.stderr); return 1
+    recipes = Path(os.environ.get('NPT_GET_RECIPES', Path(__file__).resolve().parent / 'recipes'))
+    if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', source):
+        recipe = recipes / (source + '.nix')
+        if recipe.is_file():
+            print(tr(f'Buduję {source} ze źródeł według przepisu {recipe}.', f'Building {source} from source using {recipe}.'), flush=True)
+            return run(['nix', 'build', '--file', str(recipe)])
     path = Path(source).expanduser()
     if path.exists():
         path = path.resolve()

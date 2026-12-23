@@ -6,7 +6,7 @@
       pkgs.writeShellApplication {
         name = "npt-get";
         runtimeInputs = [ pkgs.python3 ];
-        text = ''exec ${pkgs.python3}/bin/python3 ${./npt-get.py} "$@"'';
+        text = ''export NPT_GET_RECIPES=${./recipes}; exec ${pkgs.python3}/bin/python3 ${./npt-get.py} "$@"'';
       };
   };
 }

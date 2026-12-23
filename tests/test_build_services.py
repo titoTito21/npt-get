@@ -32,8 +32,16 @@ class NewFeaturesTests(unittest.TestCase):
     def test_search_requires_selection(self):
         data = json.dumps({'items': [{'full_name': 'owner/speechd-el', 'html_url': 'https://github.com/owner/speechd-el'}]}).encode()
         with patch.object(m.urllib.request, 'urlopen', return_value=io.BytesIO(data)), patch('builtins.input', return_value='1'), patch.object(m, 'run', return_value=0) as run:
-            self.assertEqual(m.build_package('speechd-el'), 0)
+            self.assertEqual(m.build_package('example-package'), 0)
             run.assert_called_once_with(['nix', 'build', 'github:owner/speechd-el'])
+
+    def test_catalog_recipe_builds_from_source(self):
+        with tempfile.TemporaryDirectory() as folder:
+            recipe = Path(folder) / 'speechd-el.nix'
+            recipe.write_text('{}')
+            with patch.dict(os.environ, {'NPT_GET_RECIPES': folder}), patch.object(m, 'run', return_value=0) as run:
+                self.assertEqual(m.build_package('speechd-el'), 0)
+                run.assert_called_once_with(['nix', 'build', '--file', str(recipe)])
 
     def test_services_do_not_start_or_stop(self):
         with patch.object(m, 'run', return_value=0) as run:

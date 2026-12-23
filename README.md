@@ -43,7 +43,7 @@ npt-get build ./my-project
 npt-get build ./default.nix
 ```
 
-A bare name searches GitHub and asks you to select a repository. Remote sources need a Nix flake. Local projects can use a flake or `default.nix`. A project without a Nix build definition needs a suitable Nix expression first. Building produces a Nix result; it does not install it. Review source code and build definitions before choosing a project.
+A package in the bundled recipe catalog is built from source. The catalog currently includes `speechd-el`. Recipes describe the source, dependencies and build steps; add more recipes in `recipes/`. For a name without a catalog recipe, npt-get searches GitHub and asks you to select a repository. Remote sources found this way need a Nix flake. Local projects can use a flake or `default.nix`. A project without a Nix build definition needs a suitable Nix expression first. Building produces a Nix result; it does not install it. Review source code and build definitions before choosing a project.
 
 ## Other commands
 
