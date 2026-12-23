@@ -10,30 +10,90 @@ import re
 import shlex
 import subprocess
 import sys
+import urllib.request
+import urllib.parse
 from pathlib import Path
+
+
+def polish():
+    lang = os.environ.get('LC_ALL') or os.environ.get('LC_MESSAGES') or os.environ.get('LANG', '')
+    return bool(re.match(r'^pl(?:[_\-.@]|$)', lang, re.I))
+
+
+def tr(pl, en):
+    return pl if polish() else en
+
+
+def build_package(source):
+    """Build a Nix expression or flake, without installing it."""
+    if source.startswith('-') or not source:
+        print(tr('Nieprawidłowe źródło.', 'Invalid source.'), file=sys.stderr); return 1
+    path = Path(source).expanduser()
+    if path.exists():
+        path = path.resolve()
+        if path.is_file() and path.suffix == '.nix':
+            return run(['nix', 'build', '--file', str(path)])
+        if path.is_dir() and not (path / 'flake.nix').exists() and (path / 'default.nix').is_file():
+            return run(['nix', 'build', '--file', str(path / 'default.nix')])
+        return run(['nix', 'build', 'path:' + str(path)])
+    if re.fullmatch(r'[A-Za-z0-9_.-]+', source):
+        url = 'https://api.github.com/search/repositories?' + urllib.parse.urlencode({'q': source + ' in:name', 'per_page': 5})
+        try:
+            req = urllib.request.Request(url, headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'npt-get'})
+            with urllib.request.urlopen(req, timeout=15) as response:
+                items = json.load(response).get('items', [])
+        except (OSError, ValueError) as exc:
+            print(tr('Nie udało się przeszukać GitHub: ', 'GitHub search failed: ') + str(exc), file=sys.stderr); return 1
+        if not items:
+            print(tr('Nie znaleziono repozytorium.', 'No repository found.'), file=sys.stderr); return 1
+        for i, item in enumerate(items, 1):
+            print(f'{i}. {item.get("full_name", "?")} - {item.get("html_url", "")}')
+        try: answer = input(tr('Wybierz numer repozytorium (inne: anuluj): ', 'Choose a repository number (other: cancel): ')).strip()
+        except EOFError: return 1
+        if not answer.isascii() or not answer.isdigit() or not 1 <= int(answer) <= len(items): return 1
+        name = items[int(answer) - 1].get('full_name', '')
+        if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', name): return 1
+        source = 'github:' + name
+    elif source.startswith('https://github.com/'):
+        source = 'git+' + source
+    print(tr('Buduję flake Nix. Projekt bez flake wymaga lokalnego przepisu Nix.', 'Building a Nix flake. A project without a flake needs a local Nix expression.'), flush=True)
+    return run(['nix', 'build', source])
+
+
+def configure_user_services(enable, disable):
+    units = [(unit, action) for action, values in [('enable', enable), ('disable', disable)] for unit in values]
+    for unit, _ in units:
+        if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.@:-]*\.service', unit):
+            print(tr('Nieprawidłowa nazwa usługi: ', 'Invalid service name: ') + unit, file=sys.stderr); return 1
+    if set(enable) & set(disable):
+        print(tr('Nie można jednocześnie włączyć i wyłączyć usługi.', 'Cannot enable and disable the same service.'), file=sys.stderr); return 1
+    for unit, action in units:
+        code = run(['systemctl', '--user', action, unit])
+        if code: return code
+    return 0
 
 
 def run(args):
     try:
         return subprocess.run(args, check=False).returncode
     except FileNotFoundError:
-        print(f"Nie znaleziono programu: {args[0]}", file=sys.stderr)
+        print(tr(f"Nie znaleziono programu: {args[0]}", f"Program not found: {args[0]}"), file=sys.stderr)
         return 127
 
 
 def package(value):
     if value.startswith('-') or not value:
-        raise argparse.ArgumentTypeError('Nieprawidłowa nazwa pakietu')
+        raise argparse.ArgumentTypeError(tr('Nieprawidłowa nazwa pakietu', 'Invalid package name'))
     return value if '#' in value else 'nixpkgs#' + value
 
 
 def config_path(value):
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', value) or value in ('.', '..'):
-        raise argparse.ArgumentTypeError('Podaj prostą nazwę katalogu konfiguracji')
+        raise argparse.ArgumentTypeError(tr('Podaj prostą nazwę katalogu konfiguracji', 'Enter a simple configuration name'))
     base = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')).resolve()
     path = (base / value).resolve()
     if path.parent != base:
-        raise argparse.ArgumentTypeError('Katalog musi znajdować się bezpośrednio w XDG_CONFIG_HOME')
+        raise argparse.ArgumentTypeError(tr('Katalog musi znajdować się bezpośrednio w XDG_CONFIG_HOME', 'The path must be directly inside XDG_CONFIG_HOME'))
     return path
 
 
@@ -64,11 +124,11 @@ def user_profiles():
 def upgrade_all():
     source = Path('/etc/nixos')
     if not (source / 'flake.nix').is_file() or not (source / 'flake.lock').is_file():
-        print('Brak konfiguracji flake NixOS w /etc/nixos.', file=sys.stderr); return 1
+        print(tr('Brak konfiguracji flake NixOS w /etc/nixos.', 'No NixOS flake configuration in /etc/nixos.'), file=sys.stderr); return 1
     profiles = user_profiles()
-    print('Znalezione profile użytkownika:', flush=True)
+    print(tr('Znalezione profile użytkownika:', 'User profiles found:'), flush=True)
     for profile in profiles: print(' ', profile, flush=True)
-    print('Inne konta, niestandardowe lokalizacje i pakiety bez źródła wymagają osobnej obsługi.', flush=True)
+    print(tr('Inne konta, niestandardowe lokalizacje i pakiety bez źródła wymagają osobnej obsługi.', 'Other accounts, custom paths and packages without a source require separate handling.'), flush=True)
     state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'npt-get'
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix='upgrade-', dir=state))
@@ -76,41 +136,41 @@ def upgrade_all():
     shutil.copytree(source, staged, symlinks=True)
     original = digest_tree(source)
     if original != digest_tree(staged):
-        print('Konfiguracja zmieniła się podczas kopiowania. Przerwano.', file=sys.stderr); return 1
-    print(f'Przygotowuję aktualizację w {staged}.', flush=True)
+        print(tr('Konfiguracja zmieniła się podczas kopiowania. Przerwano.', 'Configuration changed during copying. Aborted.'), file=sys.stderr); return 1
+    print(tr(f'Przygotowuję aktualizację w {staged}.', f'Preparing upgrade in {staged}.'), flush=True)
     code = run(['nix', 'flake', 'update', '--flake', str(staged)])
     if code: return code
     code = run(['nix', 'build', '--no-link', str(staged) + '#nixosConfigurations.sona.config.system.build.toplevel'])
     if code: return code
-    print('Sprawdzam zmiany lock file:', flush=True)
+    print(tr('Sprawdzam zmiany lock file:', 'Checking lock file changes:'), flush=True)
     diff = run(['diff', '-u', str(source / 'flake.lock'), str(staged / 'flake.lock')])
     if diff not in (0, 1): return diff
-    print('Zastosowanie zmieni /etc/nixos/flake.lock, uruchomi nixos-rebuild switch i może zmienić działające usługi. Następnie zaktualizuje wykryte profile.', flush=True)
+    print(tr('Zastosowanie zmieni /etc/nixos/flake.lock, uruchomi nixos-rebuild switch i może zmienić działające usługi. Następnie zaktualizuje wykryte profile.', 'Applying changes updates /etc/nixos/flake.lock, runs nixos-rebuild switch and may change running services. It then upgrades the detected profiles.'), flush=True)
     try:
-        answer = input('Czy zastosować te zmiany? Wpisz TAK: ')
+        answer = input(tr('Czy zastosować te zmiany? Wpisz TAK: ', 'Apply these changes? Type TAK: '))
     except EOFError:
-        print('Nie otrzymano potwierdzenia. Niczego nie zastosowano.'); return 1
-    if answer != 'TAK': print('Anulowano. Niczego nie zastosowano.'); return 1
+        print(tr('Nie otrzymano potwierdzenia. Niczego nie zastosowano.', 'No confirmation received. Nothing was applied.')); return 1
+    if answer != 'TAK': print(tr('Anulowano. Niczego nie zastosowano.', 'Cancelled. Nothing was applied.')); return 1
     if original != digest_tree(source):
-        print('Konfiguracja systemu zmieniła się od przygotowania. Przerwano.', file=sys.stderr); return 1
+        print(tr('Konfiguracja systemu zmieniła się od przygotowania. Przerwano.', 'System configuration changed since preparation. Aborted.'), file=sys.stderr); return 1
     code = run(['sudo', 'install', '-m', '0644', str(staged / 'flake.lock'), str(source / 'flake.lock')])
     if code: return code
     code = run(['sudo', 'nixos-rebuild', 'switch', '--flake', '/etc/nixos#sona'])
     if code:
-        print('Zastosowanie systemu nie powiodło się; flake.lock w /etc/nixos został zmieniony. Profile nie zostały zaktualizowane.', file=sys.stderr); return code
+        print(tr('Zastosowanie systemu nie powiodło się; flake.lock w /etc/nixos został zmieniony. Profile nie zostały zaktualizowane.', 'System activation failed; /etc/nixos/flake.lock has changed. Profiles were not upgraded.'), file=sys.stderr); return code
     failed = False
     for profile in profiles:
-        print(f'Aktualizuję profil {profile}', flush=True)
+        print(tr(f'Aktualizuję profil {profile}', f'Upgrading profile {profile}'), flush=True)
         if run(['nix', 'profile', 'upgrade', '--profile', str(profile), '--all']): failed = True
-    if failed: print('Co najmniej jeden profil nie został zaktualizowany.', file=sys.stderr)
+    if failed: print(tr('Co najmniej jeden profil nie został zaktualizowany.', 'At least one profile was not upgraded.'), file=sys.stderr)
     return 1 if failed else 0
 
 
 # Each mapping enables an existing NixOS module. Never infer service settings
 # from a package name: installing a package alone does not configure a service.
 SYSTEM_RECIPES = {
-    'openssh': ('services.openssh.enable', 'serwer SSH i dostęp zdalny'),
-    'cups': ('services.printing.enable', 'usługa drukowania CUPS'),
+    'openssh': ('services.openssh.enable', tr('serwer SSH i dostęp zdalny', 'SSH server and remote access')),
+    'cups': ('services.printing.enable', tr('usługa drukowania CUPS', 'CUPS printing service')),
 }
 MANAGED_HEADER = '# Plik zarządzany przez npt-get. Nie edytuj ręcznie.\n'
 
@@ -123,9 +183,9 @@ def system_install(names, detected_options=None):
     config = source / 'configuration.nix'
     module = source / 'npt-get-services.nix'
     if not (source / 'flake.nix').is_file() or not config.is_file():
-        print('Wymagana jest konfiguracja /etc/nixos z flake i configuration.nix.', file=sys.stderr); return 1
+        print(tr('Wymagana jest konfiguracja /etc/nixos z flake i configuration.nix.', 'An /etc/nixos flake and configuration.nix are required.'), file=sys.stderr); return 1
     if config.is_symlink() or module.is_symlink():
-        print('Dowiązania konfiguracji nie są obsługiwane.', file=sys.stderr); return 1
+        print(tr('Dowiązania konfiguracji nie są obsługiwane.', 'Configuration symlinks are not supported.'), file=sys.stderr); return 1
     original = digest_tree(source)
     original_config = config.read_text()
     import_line = 'imports = [ ./hardware-configuration.nix'
@@ -135,21 +195,21 @@ def system_install(names, detected_options=None):
         lines = current.splitlines()
         allowed_line = re.compile(r'  (?:services|programs|hardware|virtualisation)\.[A-Za-z0-9_-]+\.enable = true;')
         if len(lines) < 3 or lines[0] != MANAGED_HEADER.strip() or lines[1] != '{ ... }: {' or lines[-1] != '}' or any(not allowed_line.fullmatch(line) for line in lines[2:-1]):
-            print('Istniejący plik npt-get-services.nix nie jest obsługiwany. Przerwano.', file=sys.stderr); return 1
+            print(tr('Istniejący plik npt-get-services.nix nie jest obsługiwany. Przerwano.', 'Existing npt-get-services.nix is not supported. Aborted.'), file=sys.stderr); return 1
         enabled = {line.strip().split(' = ')[0] for line in lines[2:-1]}
         if module_import not in original_config:
-            print('Istniejący moduł nie jest importowany. Przerwano.', file=sys.stderr); return 1
+            print(tr('Istniejący moduł nie jest importowany. Przerwano.', 'Existing module is not imported. Aborted.'), file=sys.stderr); return 1
         next_config = original_config
     else:
         if module_import in original_config or original_config.count(import_line) != 1:
-            print('Nie rozpoznano sposobu importowania modułów w configuration.nix. Przerwano.', file=sys.stderr); return 1
+            print(tr('Nie rozpoznano sposobu importowania modułów w configuration.nix. Przerwano.', 'Cannot identify the imports in configuration.nix. Aborted.'), file=sys.stderr); return 1
         next_config = original_config.replace(import_line, import_line + ' ' + module_import, 1)
         enabled = set()
     selected = {recipes[name][0] for name in names}
     if any(not re.fullmatch(r'(?:services|programs|hardware|virtualisation)\.[A-Za-z0-9_-]+\.enable', option) for option in selected):
-        print('Nieprawidłowa opcja usługi.', file=sys.stderr); return 1
+        print(tr('Nieprawidłowa opcja usługi.', 'Invalid service option.'), file=sys.stderr); return 1
     if selected <= enabled:
-        print('Wybrane przepisy są już w konfiguracji npt-get.'); return 0
+        print(tr('Wybrane przepisy są już w konfiguracji npt-get.', 'Selected options are already in the npt-get configuration.')); return 0
     enabled |= selected
     new_module = MANAGED_HEADER + '{ ... }: {\n' + ''.join(f'  {option} = true;\n' for option in sorted(enabled)) + '}\n'
     state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'npt-get'
@@ -158,35 +218,35 @@ def system_install(names, detected_options=None):
     staged = folder / 'nixos'
     shutil.copytree(source, staged, symlinks=True)
     if digest_tree(staged) != original or digest_tree(source) != original:
-        print('Konfiguracja zmieniła się podczas kopiowania. Przerwano.', file=sys.stderr); return 1
+        print(tr('Konfiguracja zmieniła się podczas kopiowania. Przerwano.', 'Configuration changed during copying. Aborted.'), file=sys.stderr); return 1
     (staged / 'configuration.nix').write_text(next_config)
     (staged / 'npt-get-services.nix').write_text(new_module)
     for name in names:
-        print(f'{name}: zostanie włączona {recipes[name][1]}.', flush=True)
-    print(f'Projekt konfiguracji: {staged}. Buduję system przed zastosowaniem.', flush=True)
+        print(tr(f'{name}: zostanie włączona {recipes[name][1]}.', f'{name}: will enable {recipes[name][1]}.'), flush=True)
+    print(tr(f'Projekt konfiguracji: {staged}. Buduję system przed zastosowaniem.', f'Configuration draft: {staged}. Building the system before applying.'), flush=True)
     code = run(['nix', 'build', '--no-link', str(staged) + '#nixosConfigurations.sona.config.system.build.toplevel'])
     if code: return code
-    print('Zmiany w konfiguracji:', flush=True)
+    print(tr('Zmiany w konfiguracji:', 'Configuration changes:'), flush=True)
     code = run(['diff', '-u', str(config), str(staged / 'configuration.nix')])
     if code not in (0, 1): return code
     print(new_module, flush=True)
-    print('Zastosowanie zmieni /etc/nixos i uruchomi nixos-rebuild switch; może zmienić uruchomione usługi i sesję.', flush=True)
+    print(tr('Zastosowanie zmieni /etc/nixos i uruchomi nixos-rebuild switch; może zmienić uruchomione usługi i sesję.', 'Applying changes modifies /etc/nixos and runs nixos-rebuild switch; running services and the session may change.'), flush=True)
     try:
-        answer = input('Czy zastosować zmiany systemowe? Wpisz TAK: ')
+        answer = input(tr('Czy zastosować zmiany systemowe? Wpisz TAK: ', 'Apply system changes? Type TAK: '))
     except EOFError:
-        print('Nie otrzymano potwierdzenia. Niczego nie zastosowano.'); return 1
+        print(tr('Nie otrzymano potwierdzenia. Niczego nie zastosowano.', 'No confirmation received. Nothing was applied.')); return 1
     if answer != 'TAK':
-        print('Anulowano. Niczego nie zastosowano.'); return 1
+        print(tr('Anulowano. Niczego nie zastosowano.', 'Cancelled. Nothing was applied.')); return 1
     if digest_tree(source) != original:
-        print('Konfiguracja systemu zmieniła się od przygotowania. Przerwano.', file=sys.stderr); return 1
+        print(tr('Konfiguracja systemu zmieniła się od przygotowania. Przerwano.', 'System configuration changed since preparation. Aborted.'), file=sys.stderr); return 1
     code = run(['sudo', 'install', '-m', '0644', str(staged / 'npt-get-services.nix'), str(module)])
     if code: return code
     if next_config != original_config:
         code = run(['sudo', 'install', '-m', '0644', str(staged / 'configuration.nix'), str(config)])
         if code:
-            print('Nie udało się zmienić configuration.nix; plik modułu pozostał w /etc/nixos.', file=sys.stderr); return code
+            print(tr('Nie udało się zmienić configuration.nix; plik modułu pozostał w /etc/nixos.', 'Failed to change configuration.nix; the module file remains in /etc/nixos.'), file=sys.stderr); return code
     code = run(['sudo', 'nixos-rebuild', 'switch', '--flake', '/etc/nixos#sona'])
-    if code: print('Przełączenie nie powiodło się; pliki konfiguracji pozostały zmienione.', file=sys.stderr)
+    if code: print(tr('Przełączenie nie powiodło się; pliki konfiguracji pozostały zmienione.', 'Switch failed; configuration files remain changed.'), file=sys.stderr)
     return code
 
 
@@ -194,7 +254,7 @@ def nix_json(args):
     try:
         result = subprocess.run(args, text=True, capture_output=True, timeout=90, check=False)
         if result.returncode:
-            return None, result.stderr.strip() or 'Nix zwrócił błąd.'
+            return None, result.stderr.strip() or tr('Nix zwrócił błąd.', 'Nix returned an error.')
         return json.loads(result.stdout), None
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         return None, str(exc)
@@ -205,7 +265,7 @@ def package_name(reference):
     ref = package(reference)
     attribute = ref.rsplit('#', 1)[-1]
     if not attribute or any(c in attribute for c in ('\n', '\r', '\0')):
-        raise ValueError('Nieprawidłowa nazwa pakietu')
+        raise ValueError(tr('Nieprawidłowa nazwa pakietu', 'Invalid package name'))
     return attribute.rsplit('.', 1)[-1]
 
 
@@ -234,16 +294,16 @@ def inspect_package(reference):
                 for entry in entries:
                     if not isinstance(entry, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_-]*', entry): continue
                     if entry == alias:
-                        reason = f'dokładna nazwa {alias}'
+                        reason = tr(f'dokładna nazwa {alias}', f'exact name {alias}')
                     elif len(normalize(alias)) >= 4 and normalize(entry) == normalize(alias):
-                        reason = f'nazwa podobna do {alias}'
+                        reason = tr(f'nazwa podobna do {alias}', f'name similar to {alias}')
                     else:
                         continue
                     candidate = (group, entry, reason)
                     if not any((g, e) == (group, entry) for g, e, _ in candidates): candidates.append(candidate)
     if len(candidates) > 12:
         candidates = candidates[:12]
-        option_error = 'Znaleziono więcej niż 12 możliwych opcji; pokazano pierwsze 12.'
+        option_error = tr('Znaleziono więcej niż 12 możliwych opcji; pokazano pierwsze 12.', 'More than 12 possible options found; showing the first 12.')
     for group, entry, reason in candidates:
         path = f'{group}.{entry}.enable'
         opt, error = nix_json(['nix', 'eval', '--json',
@@ -251,7 +311,7 @@ def inspect_package(reference):
             'x: { description = x.description; type = x.type.name; }'])
         if isinstance(opt, dict) and opt.get('type') == 'bool':
             found.append({'path': path, 'description': opt.get('description', ''), 'reason': reason})
-        elif error: option_error = 'Niektórych dopasowanych opcji nie udało się sprawdzić; mogą nie mieć opcji enable.'
+        elif error: option_error = tr('Niektórych dopasowanych opcji nie udało się sprawdzić; mogą nie mieć opcji enable.', 'Some matching options could not be checked; they may not have an enable option.')
     hints = []
     if isinstance(meta, dict) and isinstance(meta.get('position'), str):
         path = meta['position'].rsplit(':', 1)[0]
@@ -273,40 +333,40 @@ def inspect_report(reference):
         package_name(reference)
     except (ValueError, argparse.ArgumentTypeError) as exc:
         print(str(exc), file=sys.stderr); return None
-    print(f'Sprawdzam metadane pakietu {reference} i opcje NixOS...', flush=True)
+    print(tr(f'Sprawdzam metadane pakietu {reference} i opcje NixOS...', f'Checking package metadata for {reference} and NixOS options...'), flush=True)
     meta, meta_error, options, option_error, hints = inspect_package(reference)
     if meta_error:
-        print(f'Nie udało się odczytać metadanych: {meta_error}', file=sys.stderr)
+        print(tr(f'Nie udało się odczytać metadanych: {meta_error}', f'Could not read metadata: {meta_error}'), file=sys.stderr)
     if isinstance(meta, dict):
-        if meta.get('description'): print(f'Opis: {meta["description"]}')
-        if meta.get('homepage'): print(f'Strona projektu: {meta["homepage"]}')
-        if meta.get('position'): print(f'Przepis Nix: {meta["position"]}')
-        if meta.get('mainProgram'): print(f'Główny program: {meta["mainProgram"]}')
-    for line in hints: print(f'Wskazówka z przepisu: {line}')
+        if meta.get('description'): print(tr(f'Opis: {meta["description"]}', f'Description: {meta["description"]}'))
+        if meta.get('homepage'): print(tr(f'Strona projektu: {meta["homepage"]}', f'Project website: {meta["homepage"]}'))
+        if meta.get('position'): print(tr(f'Przepis Nix: {meta["position"]}', f'Nix expression: {meta["position"]}'))
+        if meta.get('mainProgram'): print(tr(f'Główny program: {meta["mainProgram"]}', f'Main program: {meta["mainProgram"]}'))
+    for line in hints: print(tr(f'Wskazówka z przepisu: {line}', f'Expression hint: {line}'))
     if option_error:
-        print(f'Nie udało się w pełni sprawdzić opcji systemowych: {option_error}', file=sys.stderr)
+        print(tr(f'Nie udało się w pełni sprawdzić opcji systemowych: {option_error}', f'Could not fully check system options: {option_error}'), file=sys.stderr)
     if options:
         for i, opt in enumerate(options, 1):
             reason = opt.get('reason')
             print(f'{i}. {opt["path"]}: {opt["description"]}' + (f' ({reason})' if reason else ''))
-        print('Dopasowanie nie dowodzi związku z pakietem ani kompletności konfiguracji. Opcja używa pakietu z konfiguracji NixOS, niekoniecznie podanego źródła.')
+        print(tr('Dopasowanie nie dowodzi związku z pakietem ani kompletności konfiguracji. Opcja używa pakietu z konfiguracji NixOS, niekoniecznie podanego źródła.', 'A match does not prove a connection or a complete configuration. The option uses the package configured in NixOS, not necessarily the requested source.'))
     else:
-        print('Nie znaleziono pasującej opcji. To nie dowodzi, że konfiguracja systemu jest zbędna.')
+        print(tr('Nie znaleziono pasującej opcji. To nie dowodzi, że konfiguracja systemu jest zbędna.', 'No matching option found. System configuration may still be necessary.'))
     return options
 
 
 def smart_install(reference):
     options = inspect_report(reference)
     if options is None: return 1
-    print('Wybierz P, aby zainstalować w profilu, numer opcji, aby przygotować zmianę systemu, albo A, aby anulować.', flush=True)
-    try: choice = input('Wybór: ').strip().upper()
+    print(tr('Wybierz P, aby zainstalować w profilu, numer opcji, aby przygotować zmianę systemu, albo A, aby anulować.', 'Choose P to install to the profile, an option number to prepare a system change, or A to cancel.'), flush=True)
+    try: choice = input(tr('Wybór: ', 'Choice: ')).strip().upper()
     except EOFError:
-        print('Brak odpowiedzi. Anulowano.'); return 1
+        print(tr('Brak odpowiedzi. Anulowano.', 'No response. Cancelled.')); return 1
     if choice == 'P': return run(['nix', 'profile', 'add', package(reference)])
     if choice.isascii() and choice.isdigit() and 1 <= int(choice) <= len(options):
         opt = options[int(choice) - 1]
         return system_install([reference], {reference: (opt['path'], opt['description'])})
-    print('Anulowano.'); return 1
+    print(tr('Anulowano.', 'Cancelled.')); return 1
 
 
 def install_packages(references):
@@ -315,7 +375,7 @@ def install_packages(references):
         except (ValueError, argparse.ArgumentTypeError) as exc:
             print(str(exc), file=sys.stderr); return 1
         if hint in ('fenrir', 'espeakup'):
-            print(f'{hint} wymaga sprawdzenia dostępności. Użyj npt-get system plan {hint}.', file=sys.stderr); return 1
+            print(tr(f'{hint} wymaga sprawdzenia dostępności. Użyj npt-get system plan {hint}.', f'{hint} requires an accessibility review. Use npt-get system plan {hint}.'), file=sys.stderr); return 1
     for ref in references:
         hint = package_name(ref)
         # Built-in mappings only apply to unqualified nixpkgs references.
@@ -326,56 +386,67 @@ def install_packages(references):
             code = smart_install(ref)
         if code:
             if len(references) > 1:
-                print('Przerwano. Pakiety z wcześniejszych kroków mogą już być zainstalowane.', file=sys.stderr)
+                print(tr('Przerwano. Pakiety z wcześniejszych kroków mogą już być zainstalowane.', 'Aborted. Packages from earlier steps may already be installed.'), file=sys.stderr)
             return code
     return 0
 
 
 def main():
-    p = argparse.ArgumentParser(prog='npt-get', description='Pakiety Nix w profilu użytkownika')
+    p = argparse.ArgumentParser(prog='npt-get', description=tr('Pakiety Nix w profilu użytkownika', 'Nix packages in the user profile'))
     sub = p.add_subparsers(dest='command', required=True)
-    for name, aliases, helptext in [('install', ['add'], 'zainstaluj pakiety'), ('remove', ['purge'], 'usuń pakiety z profilu'), ('upgrade', [], 'zaktualizuj pakiety')]:
+    for name, aliases, helptext in [('install', ['add'], tr('zainstaluj pakiety', 'install packages')), ('remove', ['purge'], tr('usuń pakiety z profilu', 'remove packages from the profile')), ('upgrade', [], tr('zaktualizuj pakiety', 'upgrade packages'))]:
         q = sub.add_parser(name, aliases=aliases, help=helptext)
         q.add_argument('packages', nargs='+' if name != 'upgrade' else '*')
-    system = sub.add_parser('system', help='przygotuj zmiany systemowe do przejrzenia')
+        if name == 'install':
+            q.add_argument('--enable-service', action='append', default=[], metavar='UNIT', help=tr('włącz automatyczne uruchamianie usługi użytkownika', 'enable a user service at login'))
+            q.add_argument('--disable-service', action='append', default=[], metavar='UNIT', help=tr('wyłącz automatyczne uruchamianie usługi użytkownika', 'disable a user service at login'))
+    build = sub.add_parser('build', help=tr('zbuduj projekt z flake lub lokalnego przepisu Nix', 'build a flake or local Nix expression'))
+    build.add_argument('source')
+    system = sub.add_parser('system', help=tr('przygotuj zmiany systemowe do przejrzenia', 'prepare system changes for review'))
     system.add_argument('action', choices=['plan', 'upgrade-plan'])
     system.add_argument('package', nargs='?', choices=['fenrir', 'espeakup'])
-    smart = sub.add_parser('smart', help='sprawdź pakiet i opcje systemu'); smart.add_argument('package')
-    inspect = sub.add_parser('inspect', help='sprawdź pakiet bez instalowania'); inspect.add_argument('package')
-    s = sub.add_parser('search', help='wyszukaj w nixpkgs'); s.add_argument('query')
-    sub.add_parser('upgrade-all', help='zaktualizuj system i wykryte profile użytkownika')
-    sub.add_parser('list', help='wyświetl profil')
-    sub.add_parser('history', help='wyświetl historię profilu')
-    sub.add_parser('rollback', help='przywróć poprzednią generację profilu')
-    c = sub.add_parser('config', help='otwórz plik konfiguracji użytkownika'); c.add_argument('name', type=config_path)
-    svc = sub.add_parser('service', help='sprawdź lub włącz usługę użytkownika')
+    smart = sub.add_parser('smart', help=tr('sprawdź pakiet i opcje systemu', 'inspect a package and system options')); smart.add_argument('package')
+    inspect = sub.add_parser('inspect', help=tr('sprawdź pakiet bez instalowania', 'inspect a package without installing it')); inspect.add_argument('package')
+    s = sub.add_parser('search', help=tr('wyszukaj w nixpkgs', 'search nixpkgs')); s.add_argument('query')
+    sub.add_parser('upgrade-all', help=tr('zaktualizuj system i wykryte profile użytkownika', 'upgrade the system and detected user profiles'))
+    sub.add_parser('list', help=tr('wyświetl profil', 'show the profile'))
+    sub.add_parser('history', help=tr('wyświetl historię profilu', 'show profile history'))
+    sub.add_parser('rollback', help=tr('przywróć poprzednią generację profilu', 'restore the previous profile generation'))
+    c = sub.add_parser('config', help=tr('otwórz plik konfiguracji użytkownika', 'open a user configuration file')); c.add_argument('name', type=config_path)
+    svc = sub.add_parser('service', help=tr('sprawdź lub włącz usługę użytkownika', 'inspect or enable a user service'))
     svc.add_argument('action', choices=['status', 'enable', 'disable'])
     svc.add_argument('unit')
     a = p.parse_args()
+    if a.command == 'build':
+        return build_package(a.source)
     if a.command in ('install', 'add'):
-        return install_packages(a.packages)
+        units = a.enable_service + a.disable_service
+        if any(not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.@:-]*\.service', unit) for unit in units) or set(a.enable_service) & set(a.disable_service):
+            p.error(tr('Nieprawidłowe lub sprzeczne nazwy usług.', 'Invalid or conflicting service names.'))
+        code = install_packages(a.packages)
+        return code if code else configure_user_services(a.enable_service, a.disable_service)
     if a.command == 'smart':
         return install_packages([a.package])
     if a.command == 'inspect':
         return 0 if inspect_report(a.package) is not None else 1
     if a.command in ('remove', 'purge'):
-        if any(x.startswith('-') for x in a.packages): p.error('Nieprawidłowa nazwa pakietu')
-        if a.command == 'purge': print('Uwaga: konfiguracja i dane użytkownika pozostają na miejscu.', flush=True)
+        if any(x.startswith('-') for x in a.packages): p.error(tr('Nieprawidłowa nazwa pakietu', 'Invalid package name'))
+        if a.command == 'purge': print(tr('Uwaga: konfiguracja i dane użytkownika pozostają na miejscu.', 'Note: user configuration and data remain in place.'), flush=True)
         return run(['nix', 'profile', 'remove', *a.packages])
     if a.command == 'upgrade':
-        if any(x.startswith('-') for x in a.packages): p.error('Nieprawidłowa nazwa pakietu')
+        if any(x.startswith('-') for x in a.packages): p.error(tr('Nieprawidłowa nazwa pakietu', 'Invalid package name'))
         
         if a.packages:
             return run(['nix', 'profile', 'upgrade', *a.packages])
-        print('Aktualizuję pakiety profilu mające źródło aktualizacji. System NixOS wymaga osobnego planu: npt-get system upgrade-plan.', flush=True)
+        print(tr('Aktualizuję pakiety profilu mające źródło aktualizacji. System NixOS wymaga osobnego planu: npt-get system upgrade-plan.', 'Upgrading profile packages with an update source. NixOS requires a separate plan: npt-get system upgrade-plan.'), flush=True)
         return run(['nix', 'profile', 'upgrade', '--all'])
     if a.command == 'upgrade-all':
         return upgrade_all()
     if a.command == 'system':
-        if a.action == 'plan' and not a.package: p.error('Podaj fenrir albo espeakup')
-        if a.action == 'upgrade-plan' and a.package: p.error('Nie podawaj pakietu przy upgrade-plan')
+        if a.action == 'plan' and not a.package: p.error(tr('Podaj fenrir albo espeakup', 'Specify fenrir or espeakup'))
+        if a.action == 'upgrade-plan' and a.package: p.error(tr('Nie podawaj pakietu przy upgrade-plan', 'Do not specify a package with upgrade-plan'))
         if a.package == 'fenrir':
-            print('Fenrir: sprawdź istniejącą usługę. Sona może już nią zarządzać; nie tworzę drugiej usługi.', flush=True)
+            print(tr('Fenrir: sprawdź istniejącą usługę. Sona może już nią zarządzać; nie tworzę drugiej usługi.', 'Fenrir: check the existing service. Sona may already manage it; no second service will be created.'), flush=True)
             return run(['systemctl', 'status', 'fenrir.service', '--no-pager'])
         state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'npt-get'
         state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -383,11 +454,11 @@ def main():
         os.chmod(folder, 0o700)
         if a.action == 'upgrade-plan':
             shutil.copytree('/etc/nixos', folder / 'nixos', symlinks=True)
-            print(f'Kopia konfiguracji: {folder / "nixos"}. Zawiera dane systemu; jest dostępna tylko dla właściciela.', flush=True)
-            print('Aktualizuję lock file w kopii. Nie zmieniam /etc/nixos ani działającego systemu.', flush=True)
+            print(tr(f'Kopia konfiguracji: {folder / "nixos"}. Zawiera dane systemu; jest dostępna tylko dla właściciela.', f'Configuration copy: {folder / "nixos"}. It contains system data and is accessible only to its owner.'), flush=True)
+            print(tr('Aktualizuję lock file w kopii. Nie zmieniam /etc/nixos ani działającego systemu.', 'Updating the lock file in the copy. /etc/nixos and the running system are unchanged.'), flush=True)
             code = run(['nix', 'flake', 'update', '--flake', str(folder / 'nixos')])
-            if code: print('Aktualizacja kopii nie powiodła się.', file=sys.stderr); return code
-            print(f'Plan zapisany w {folder / "nixos"}. Należy sprawdzić różnice i zbudować system przed zastosowaniem.', flush=True)
+            if code: print(tr('Aktualizacja kopii nie powiodła się.', 'Failed to update the copy.'), file=sys.stderr); return code
+            print(tr(f'Plan zapisany w {folder / "nixos"}. Należy sprawdzić różnice i zbudować system przed zastosowaniem.', f'Plan saved in {folder / "nixos"}. Review the differences and build the system before applying.'), flush=True)
             return 0
         draft = folder / 'espeakup.nix'
         draft.write_text('''# Projekt do sprawdzenia. Nie jest włączony do systemu.
@@ -402,22 +473,22 @@ def main():
   };
 }
 ''')
-        print(f'Zapisano projekt: {draft}. Wymaga sprawdzenia, w tym współpracy z Fenrir. Nie zmieniono systemu.', flush=True)
+        print(tr(f'Zapisano projekt: {draft}. Wymaga sprawdzenia, w tym współpracy z Fenrir. Nie zmieniono systemu.', f'Draft saved: {draft}. Review it, including compatibility with Fenrir. The system was not changed.'), flush=True)
         return 0
     if a.command == 'search':
-        if a.query.startswith('-'): p.error('Nieprawidłowe wyszukiwanie')
+        if a.query.startswith('-'): p.error(tr('Nieprawidłowe wyszukiwanie', 'Invalid search'))
         return run(['nix', 'search', 'nixpkgs', a.query])
     if a.command in ('list', 'history', 'rollback'):
         return run(['nix', 'profile', a.command])
     if a.command == 'config':
         if not a.name.is_file():
-            print(f'Nie istnieje plik: {a.name}', file=sys.stderr); return 1
+            print(tr(f'Nie istnieje plik: {a.name}', f'File does not exist: {a.name}'), file=sys.stderr); return 1
         editor = shlex.split(os.environ.get('EDITOR', 'nano'))
-        if not editor: print('Zmienna EDITOR jest pusta.', file=sys.stderr); return 1
+        if not editor: print(tr('Zmienna EDITOR jest pusta.', 'EDITOR is empty.'), file=sys.stderr); return 1
         return run([*editor, str(a.name)])
     if a.command == 'service':
-        if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.@:-]*\.service', a.unit): p.error('Podaj nazwę jednostki zakończoną na .service')
-        if a.action != 'status': print('Zmiana ustawień uruchamiania usługi użytkownika; nie uruchamiam ani nie zatrzymuję usługi.', flush=True)
+        if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.@:-]*\.service', a.unit): p.error(tr('Podaj nazwę jednostki zakończoną na .service', 'Enter a unit name ending in .service'))
+        if a.action != 'status': print(tr('Zmiana ustawień uruchamiania usługi użytkownika; nie uruchamiam ani nie zatrzymuję usługi.', 'Changing user service startup settings; the service will not be started or stopped.'), flush=True)
         return run(['systemctl', '--user', a.action, a.unit])
     return 2
 

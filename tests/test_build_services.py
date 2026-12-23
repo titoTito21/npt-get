@@ -1,0 +1,52 @@
+import importlib.util
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location('npt_get_new', Path(__file__).resolve().parents[1] / 'npt-get.py')
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+
+class NewFeaturesTests(unittest.TestCase):
+    def test_locale_precedence(self):
+        with patch.dict(os.environ, {'LANG': 'pl_PL.UTF-8', 'LC_MESSAGES': 'en_US.UTF-8', 'LC_ALL': ''}, clear=True):
+            self.assertFalse(m.polish())
+        with patch.dict(os.environ, {'LANG': 'en_US.UTF-8', 'LC_ALL': 'pl_PL.UTF-8'}, clear=True):
+            self.assertTrue(m.polish())
+        with patch.dict(os.environ, {'LANG': 'pt_BR.UTF-8'}, clear=True):
+            self.assertFalse(m.polish())
+
+    def test_local_expression(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'default.nix'
+            path.write_text('{}')
+            with patch.object(m, 'run', return_value=0) as run:
+                self.assertEqual(m.build_package(folder), 0)
+                run.assert_called_once_with(['nix', 'build', '--file', str(path)])
+
+    def test_search_requires_selection(self):
+        data = json.dumps({'items': [{'full_name': 'owner/speechd-el', 'html_url': 'https://github.com/owner/speechd-el'}]}).encode()
+        with patch.object(m.urllib.request, 'urlopen', return_value=io.BytesIO(data)), patch('builtins.input', return_value='1'), patch.object(m, 'run', return_value=0) as run:
+            self.assertEqual(m.build_package('speechd-el'), 0)
+            run.assert_called_once_with(['nix', 'build', 'github:owner/speechd-el'])
+
+    def test_services_do_not_start_or_stop(self):
+        with patch.object(m, 'run', return_value=0) as run:
+            self.assertEqual(m.configure_user_services(['one.service'], ['two.service']), 0)
+            self.assertEqual([x.args[0] for x in run.call_args_list], [['systemctl', '--user', 'enable', 'one.service'], ['systemctl', '--user', 'disable', 'two.service']])
+
+    def test_invalid_or_conflicting_services_do_nothing(self):
+        with patch.object(m, 'run') as run:
+            self.assertEqual(m.configure_user_services(['one.service'], ['one.service']), 1)
+            self.assertEqual(m.configure_user_services(['--bad.service'], []), 1)
+            run.assert_not_called()
+
+    def test_install_failure_does_not_change_service(self):
+        with patch('sys.argv', ['npt-get', 'install', 'foo', '--enable-service', 'foo.service']), patch.object(m, 'install_packages', return_value=1), patch.object(m, 'configure_user_services') as services:
+            self.assertEqual(m.main(), 1)
+            services.assert_not_called()
