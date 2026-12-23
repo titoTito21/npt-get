@@ -35,33 +35,65 @@ def detected_dependencies(source_dir):
             for name in re.findall(pattern, path.read_text(errors='replace'), re.IGNORECASE):
                 if name not in found:
                     found.append(name)
+    srcinfo = source_dir / '.SRCINFO'
+    if srcinfo.is_file() and srcinfo.stat().st_size <= 1000000:
+        for line in srcinfo.read_text(errors='replace').splitlines():
+            match = re.match(r'^\s*(?:depends|makedepends|checkdepends)(?:_[a-zA-Z0-9_]+)?\s*=\s*([A-Za-z0-9_+.-]+)', line)
+            if match and match.group(1) not in found: found.append(match.group(1))
     return found
 
 
-def build_package(source, build_deps=None):
+def build_package(source, build_deps=None, source_kind="github"):
     """Fetch and build common projects without a package-specific recipe."""
     if source.startswith('-') or not source:
         print(tr('Nieprawidłowe źródło.', 'Invalid source.'), file=sys.stderr); return 1
     display_name = Path(source.rstrip('/')).name.removesuffix('.git')
     local = Path(source).expanduser()
     if not local.exists() and re.fullmatch(r'[A-Za-z0-9_.-]+', source):
-        url = 'https://api.github.com/search/repositories?' + urllib.parse.urlencode({'q': source + ' in:name', 'per_page': 5})
+        if source_kind == 'github':
+            url = 'https://api.github.com/search/repositories?' + urllib.parse.urlencode({'q': source + ' in:name', 'per_page': 5})
+        elif source_kind == 'gitlab':
+            url = 'https://gitlab.com/api/v4/projects?' + urllib.parse.urlencode({'search': source, 'simple': 'true', 'per_page': 5})
+        else:
+            url = 'https://aur.archlinux.org/rpc/v5/search/' + urllib.parse.quote(source, safe='')
         try:
-            req = urllib.request.Request(url, headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'npt-get'})
+            req = urllib.request.Request(url, headers={'Accept': 'application/json', 'User-Agent': 'npt-get'})
             with urllib.request.urlopen(req, timeout=15) as response:
-                items = json.load(response).get('items', [])
-        except (OSError, ValueError) as exc:
-            print(tr('Nie udało się przeszukać GitHub: ', 'GitHub search failed: ') + str(exc), file=sys.stderr); return 1
+                data = json.load(response)
+            if source_kind == 'github':
+                items = [(i.get('full_name', ''), i.get('html_url', '')) for i in data.get('items', [])]
+            elif source_kind == 'gitlab':
+                items = [(i.get('path_with_namespace', ''), i.get('web_url', '')) for i in data]
+            else:
+                items = [(i.get('Name', ''), 'https://aur.archlinux.org/packages/' + i.get('Name', '')) for i in data.get('results', [])[:5]]
+        except (OSError, ValueError, TypeError) as exc:
+            print(tr('Nie udało się przeszukać źródła: ', 'Source search failed: ') + str(exc), file=sys.stderr); return 1
         if not items:
             print(tr('Nie znaleziono repozytorium.', 'No repository found.'), file=sys.stderr); return 1
-        for i, item in enumerate(items, 1):
-            print(f'{i}. {item.get("full_name", "?")} - {item.get("html_url", "")}')
+        for i, (name, url) in enumerate(items, 1): print(f'{i}. {name} - {url}')
         try: answer = input(tr('Wybierz numer repozytorium (inne: anuluj): ', 'Choose a repository number (other: cancel): ')).strip()
         except EOFError: return 1
         if not answer.isascii() or not answer.isdigit() or not 1 <= int(answer) <= len(items): return 1
-        name = items[int(answer) - 1].get('full_name', '')
-        if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', name): return 1
-        source = 'https://github.com/' + name + '.git'
+        name, url = items[int(answer) - 1]
+        if source_kind == 'aur':
+            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.+\-]*', name): return 1
+            source = 'https://aur.archlinux.org/' + name + '.git'
+        else:
+            host = 'github.com' if source_kind == 'github' else 'gitlab.com'
+            if not re.fullmatch(r'[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+', name): return 1
+            source = 'https://' + host + '/' + name + '.git'
+        display_name = name.rsplit('/', 1)[-1]
+    elif source.startswith('gitlab:'):
+        name = source[len('gitlab:'):]
+        if not re.fullmatch(r'[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+', name):
+            print(tr('Nieprawidłowy adres GitLab.', 'Invalid GitLab reference.'), file=sys.stderr); return 1
+        source = 'https://gitlab.com/' + name + '.git'
+    elif source.startswith('aur:'):
+        name = source[len('aur:'):]
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.+\-]*', name):
+            print(tr('Nieprawidłowa nazwa AUR.', 'Invalid AUR package name.'), file=sys.stderr); return 1
+        source = 'https://aur.archlinux.org/' + name + '.git'
+        display_name = name
     elif source.startswith('github:'):
         name = source[len('github:'):]
         if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', name):
@@ -118,7 +150,7 @@ def build_package(source, build_deps=None):
     helper = os.environ.get('NPT_GET_SOURCE_BUILDER', str(Path(__file__).resolve().with_name('source_build.py')))
     print(tr(f'Źródła i wynik budowania: {root}', f'Source and build output: {root}'), flush=True)
     print(tr('Programy projektu zostaną uruchomione podczas budowania.', 'Project build commands will be executed.'), flush=True)
-    command = ['nix', 'shell', 'nixpkgs#python3', 'nixpkgs#gnumake', 'nixpkgs#cmake', 'nixpkgs#meson', 'nixpkgs#ninja', 'nixpkgs#pkg-config', 'nixpkgs#stdenv.cc', 'nixpkgs#emacs-nox', 'nixpkgs#texinfo', '--command', 'python3', helper, str(root)]
+    command = ['nix', 'shell', 'nixpkgs#python3', 'nixpkgs#gnumake', 'nixpkgs#cmake', 'nixpkgs#meson', 'nixpkgs#ninja', 'nixpkgs#pkg-config', 'nixpkgs#stdenv.cc', 'nixpkgs#emacs-nox', 'nixpkgs#texinfo', 'nixpkgs#pacman', 'nixpkgs#fakeroot', 'nixpkgs#file', 'nixpkgs#binutils', 'nixpkgs#libarchive', 'nixpkgs#zstd', '--command', 'python3', helper, str(root)]
     code = run(command)
     if code: return code
     while True:
@@ -489,6 +521,7 @@ def main():
             q.add_argument('--disable-service', action='append', default=[], metavar='UNIT', help=tr('wyłącz automatyczne uruchamianie usługi użytkownika', 'disable a user service at login'))
     build = sub.add_parser('build', help=tr('zbuduj projekt ze źródeł', 'build a project from source'))
     build.add_argument('source')
+    build.add_argument('--source', dest='source_kind', choices=['github', 'gitlab', 'aur'], default='github', help=tr('źródło wyszukiwania', 'search source'))
     build.add_argument('--build-dep', action='append', default=[], metavar='PACKAGE', help=tr('dodaj zależność z nixpkgs do kompilacji', 'add a nixpkgs build dependency'))
     system = sub.add_parser('system', help=tr('przygotuj zmiany systemowe do przejrzenia', 'prepare system changes for review'))
     system.add_argument('action', choices=['plan', 'upgrade-plan'])
@@ -506,7 +539,7 @@ def main():
     svc.add_argument('unit')
     a = p.parse_args()
     if a.command == 'build':
-        return build_package(a.source, a.build_dep)
+        return build_package(a.source, a.build_dep, a.source_kind)
     if a.command in ('install', 'add'):
         units = a.enable_service + a.disable_service
         if any(not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.@:-]*\.service', unit) for unit in units) or set(a.enable_service) & set(a.disable_service):

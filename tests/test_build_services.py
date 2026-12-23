@@ -38,6 +38,24 @@ class NewFeaturesTests(unittest.TestCase):
             self.assertEqual(run.call_args_list[0].args[0][:5], ['git', 'clone', '--depth', '1', '--'])
             self.assertEqual(run.call_args_list[1].args[0][:2], ['nix', 'shell'])
 
+    def test_gitlab_and_aur_search(self):
+        samples = [
+            ('gitlab', [{'path_with_namespace': 'team/project', 'web_url': 'https://gitlab.com/team/project'}], 'https://gitlab.com/team/project.git'),
+            ('aur', {'results': [{'Name': 'demo'}]}, 'https://aur.archlinux.org/demo.git'),
+        ]
+        for kind, data, expected in samples:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as folder:
+                response = io.BytesIO(json.dumps(data).encode())
+                with patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m.urllib.request, 'urlopen', return_value=response), patch('builtins.input', side_effect=['1', 'n']), patch.object(m, 'run', return_value=0) as run:
+                    self.assertEqual(m.build_package('demo', source_kind=kind), 0)
+                    self.assertEqual(run.call_args_list[0].args[0][-2], expected)
+
+    def test_srcinfo_dependencies(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder)
+            (source / '.SRCINFO').write_text('pkgbase = example\n\tdepends = zlib>=1\n\tmakedepends = cmake\n')
+            self.assertEqual(m.detected_dependencies(source), ['zlib', 'cmake'])
+
     def test_detects_literal_build_dependencies(self):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder)

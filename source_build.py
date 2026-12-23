@@ -34,6 +34,25 @@ def main():
     def run(args):
         print('+', ' '.join(args), flush=True)
         return subprocess.run(args, cwd=source, env=env, check=False).returncode
+    if (source / 'PKGBUILD').is_file():
+        packages = root / 'packages'
+        packages.mkdir(exist_ok=True)
+        env['PKGDEST'] = str(packages)
+        if len(sys.argv) > 2 and sys.argv[2] == 'install':
+            archives = sorted(packages.glob('*.pkg.tar.*'))
+            if not archives:
+                print('No AUR package archive was built.', file=sys.stderr); return 1
+            stage = root / 'stage'
+            stage.mkdir(exist_ok=True)
+            for archive in archives:
+                code = run(['bsdtar', '-xf', str(archive), '-C', str(stage)])
+                if code: return code
+            return 0
+        makepkg = shutil.which('makepkg', path=env['PATH'])
+        if not makepkg:
+            print('makepkg was not found.', file=sys.stderr); return 1
+        config = Path(makepkg).resolve().parent.parent / 'etc/makepkg.conf'
+        return run(['makepkg', '--config', str(config), '--nodeps', '--nocheck', '--noconfirm', '--nosign'])
     if len(sys.argv) > 2 and sys.argv[2] == 'install':
         stage = root / 'stage'
         stage.mkdir(exist_ok=True)
