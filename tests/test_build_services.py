@@ -26,14 +26,14 @@ class NewFeaturesTests(unittest.TestCase):
             source = Path(folder) / 'project'
             source.mkdir()
             (source / 'Makefile').write_text('all:\n\t@true\n')
-            with patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m, 'run', return_value=0) as run:
+            with patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m, 'run', return_value=0) as run, patch('builtins.input', return_value='n'):
                 self.assertEqual(m.build_package(str(source)), 0)
                 self.assertEqual(run.call_args.args[0][:2], ['nix', 'shell'])
                 self.assertTrue((Path(run.call_args.args[0][-1]) / 'source/Makefile').exists())
 
     def test_search_requires_selection(self):
         data = json.dumps({'items': [{'full_name': 'owner/example', 'html_url': 'https://github.com/owner/example'}]}).encode()
-        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m.urllib.request, 'urlopen', return_value=io.BytesIO(data)), patch('builtins.input', return_value='1'), patch.object(m, 'run', return_value=0) as run:
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m.urllib.request, 'urlopen', return_value=io.BytesIO(data)), patch('builtins.input', side_effect=['1', 'n']), patch.object(m, 'run', return_value=0) as run:
             self.assertEqual(m.build_package('example'), 0)
             self.assertEqual(run.call_args_list[0].args[0][:5], ['git', 'clone', '--depth', '1', '--'])
             self.assertEqual(run.call_args_list[1].args[0][:2], ['nix', 'shell'])

@@ -28,6 +28,7 @@ def build_package(source):
     """Fetch and build common projects without a package-specific recipe."""
     if source.startswith('-') or not source:
         print(tr('Nieprawidłowe źródło.', 'Invalid source.'), file=sys.stderr); return 1
+    display_name = Path(source.rstrip('/')).name.removesuffix('.git')
     local = Path(source).expanduser()
     if not local.exists() and re.fullmatch(r'[A-Za-z0-9_.-]+', source):
         url = 'https://api.github.com/search/repositories?' + urllib.parse.urlencode({'q': source + ' in:name', 'per_page': 5})
@@ -69,7 +70,33 @@ def build_package(source):
     helper = os.environ.get('NPT_GET_SOURCE_BUILDER', str(Path(__file__).resolve().with_name('source_build.py')))
     print(tr(f'Źródła i wynik budowania: {root}', f'Source and build output: {root}'), flush=True)
     print(tr('Programy projektu zostaną uruchomione podczas budowania.', 'Project build commands will be executed.'), flush=True)
-    return run(['nix', 'shell', 'nixpkgs#python3', 'nixpkgs#gnumake', 'nixpkgs#cmake', 'nixpkgs#meson', 'nixpkgs#ninja', 'nixpkgs#pkg-config', 'nixpkgs#stdenv.cc', 'nixpkgs#emacs-nox', 'nixpkgs#texinfo', '--command', 'python3', helper, str(root)])
+    command = ['nix', 'shell', 'nixpkgs#python3', 'nixpkgs#gnumake', 'nixpkgs#cmake', 'nixpkgs#meson', 'nixpkgs#ninja', 'nixpkgs#pkg-config', 'nixpkgs#stdenv.cc', 'nixpkgs#emacs-nox', 'nixpkgs#texinfo', '--command', 'python3', helper, str(root)]
+    code = run(command)
+    if code: return code
+    while True:
+        try:
+            answer = input(tr(f'Czy chcesz zainstalować zbudowany pakiet {display_name}? [t/n] ', f'Do you want to install the built package {display_name}? [y/n] ')).strip().lower()
+        except EOFError:
+            print(tr('Pominięto instalację.', 'Installation skipped.')); return 0
+        if answer == 'n': return 0
+        if answer == ('t' if polish() else 'y'): break
+    code = run(command + ['install'])
+    if code: return code
+    stage = root / 'stage'
+    candidates = [stage / 'usr/local', stage / 'usr']
+    content = next((p for p in candidates if p.is_dir() and any(p.iterdir())), None)
+    if content is None:
+        print(tr('Projekt nie umieścił plików w katalogu instalacji. Sprawdź instrukcję projektu.', 'The project did not place files in the installation directory. Check its instructions.'), file=sys.stderr); return 1
+    try:
+        result = subprocess.run(['nix', 'store', 'add-path', str(content)], text=True, capture_output=True, check=False)
+    except OSError as exc:
+        print(str(exc), file=sys.stderr); return 1
+    if result.returncode:
+        print(result.stderr, file=sys.stderr); return result.returncode
+    store_path = result.stdout.strip()
+    if not store_path.startswith('/nix/store/') or '\n' in store_path:
+        print(tr('Nieprawidłowa ścieżka wyniku Nix.', 'Invalid Nix store result.'), file=sys.stderr); return 1
+    return run(['nix', 'profile', 'add', store_path])
 
 
 def configure_user_services(enable, disable):

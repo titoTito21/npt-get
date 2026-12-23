@@ -22,14 +22,23 @@ def main():
     def run(args):
         print('+', ' '.join(args), flush=True)
         return subprocess.run(args, cwd=source, env=env, check=False).returncode
+    if len(sys.argv) > 2 and sys.argv[2] == 'install':
+        stage = root / 'stage'
+        stage.mkdir(exist_ok=True)
+        env['DESTDIR'] = str(stage)
+        if (source / 'CMakeLists.txt').is_file():
+            return run(['cmake', '--install', 'build'])
+        if (source / 'meson.build').is_file():
+            return run(['meson', 'install', '-C', 'build', '--no-rebuild'])
+        return run(['make', 'install', 'prefix=/usr', 'PREFIX=/usr'])
     if (source / 'CMakeLists.txt').is_file():
-        code = run(['cmake', '-S', '.', '-B', 'build', '-DCMAKE_INSTALL_PREFIX=' + str(root / 'output')])
+        code = run(['cmake', '-S', '.', '-B', 'build', '-DCMAKE_INSTALL_PREFIX=/usr'])
         return code or run(['cmake', '--build', 'build'])
     if (source / 'meson.build').is_file():
-        code = run(['meson', 'setup', 'build', '--prefix', str(root / 'output')])
+        code = run(['meson', 'setup', 'build', '--prefix', '/usr'])
         return code or run(['meson', 'compile', '-C', 'build'])
     if (source / 'configure').is_file():
-        code = run(['sh', './configure', '--prefix=' + str(root / 'output')])
+        code = run(['sh', './configure', '--prefix=/usr'])
         return code or run(['make'])
     if (source / 'Makefile').is_file() or (source / 'makefile').is_file():
         return run(['make'])
