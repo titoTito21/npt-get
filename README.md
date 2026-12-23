@@ -4,7 +4,7 @@ A command-line package manager for a Nix user profile on NixOS. It uses Polish w
 
 ## Install
 
-You need Nix with `nix-command` and flakes enabled. The supplied flake supports x86_64-linux.
+You need Nix installed first. The installer enables `nix-command` and flakes for its own command and automatically fetches npt-get and its runtime dependencies, including Python, Git and Nix. The supplied flake supports x86_64-linux. NixOS system operations also require the host tools systemctl, sudo and nixos-rebuild.
 
 ```sh
 ./install.sh

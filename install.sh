@@ -1,13 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
+
+language="${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}"
+message() {
+  case "$language" in
+    pl|pl[_\-.@]*) printf '%s\n' "$1" ;;
+    *) printf '%s\n' "$2" ;;
+  esac
+}
+
 if ! command -v nix >/dev/null 2>&1; then
-  echo 'Nie znaleziono Nix. Zainstaluj Nix i włącz flakes oraz nix-command.' >&2
+  message 'Nie znaleziono Nix. Zainstaluj Nix przed instalacją npt-get.' 'Nix was not found. Install Nix before installing npt-get.' >&2
   exit 1
 fi
 project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 if [[ ! -f "$project_dir/flake.nix" ]]; then
-  echo 'Uruchom skrypt z katalogu repozytorium npt-get.' >&2
+  message 'Nie znaleziono flake.nix w katalogu npt-get.' 'Could not find flake.nix in the npt-get directory.' >&2
   exit 1
 fi
-nix profile add "path:$project_dir"
-printf '%s\n' 'Zainstalowano npt-get w profilu użytkownika.' 'Uruchom npt-get --help. Jeśli polecenie nie jest widoczne, otwórz nowy terminal.'
+message 'Instaluję npt-get i jego zależności w profilu użytkownika.' 'Installing npt-get and its dependencies in the user profile.'
+nix --extra-experimental-features 'nix-command flakes' profile add "path:$project_dir"
+message 'Zainstalowano npt-get. Uruchom npt-get --help.' 'Installed npt-get. Run npt-get --help.'
