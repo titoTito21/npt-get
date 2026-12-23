@@ -14,6 +14,18 @@ def main():
     env.update(HOME=str(root / 'home'), XDG_CONFIG_HOME=str(root / 'config'),
                XDG_RUNTIME_DIR=str(root / 'runtime'), XDG_CACHE_HOME=str(root / 'cache'),
                DBUS_SESSION_BUS_ADDRESS='disabled:', PATH=str(root / 'bin') + os.pathsep + env.get('PATH', ''))
+    deps_file = root / 'dependencies'
+    dependencies = deps_file.read_text().splitlines() if deps_file.is_file() else []
+    for variable, suffixes in {
+        'PATH': ['bin'], 'PKG_CONFIG_PATH': ['lib/pkgconfig', 'share/pkgconfig'],
+        'CMAKE_PREFIX_PATH': [''], 'CPATH': ['include'], 'LIBRARY_PATH': ['lib'],
+        'LD_LIBRARY_PATH': ['lib'],
+    }.items():
+        paths = [str(Path(dep) / suffix) for dep in dependencies for suffix in suffixes if (Path(dep) / suffix).is_dir()]
+        if paths:
+            env[variable] = os.pathsep.join(paths + ([env[variable]] if env.get(variable) else []))
+    # Keep the speech stand-in first even when dependencies provide binaries.
+    env['PATH'] = str(root / 'bin') + os.pathsep + env['PATH']
     env.pop('DISPLAY', None)
     env.pop('WAYLAND_DISPLAY', None)
     if shutil.which('spd-say', path=env['PATH']) != str(root / 'bin' / 'spd-say'):

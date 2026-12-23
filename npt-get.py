@@ -24,7 +24,21 @@ def tr(pl, en):
     return pl if polish() else en
 
 
-def build_package(source):
+def detected_dependencies(source_dir):
+    """Find literal dependency declarations; dynamic expressions need manual input."""
+    found = []
+    patterns = [('meson.build', r"\bdependency\s*\(\s*['\"]([A-Za-z0-9_+.-]+)['\"]"),
+                ('CMakeLists.txt', r'\bfind_package\s*\(\s*([A-Za-z0-9_+.-]+)')]
+    for filename, pattern in patterns:
+        path = source_dir / filename
+        if path.is_file() and path.stat().st_size <= 1000000:
+            for name in re.findall(pattern, path.read_text(errors='replace'), re.IGNORECASE):
+                if name not in found:
+                    found.append(name)
+    return found
+
+
+def build_package(source, build_deps=None):
     """Fetch and build common projects without a package-specific recipe."""
     if source.startswith('-') or not source:
         print(tr('Nieprawidłowe źródło.', 'Invalid source.'), file=sys.stderr); return 1
@@ -67,6 +81,40 @@ def build_package(source):
         if code: return code
     else:
         print(tr('Podaj katalog projektu lub adres repozytorium Git.', 'Provide a project directory or a Git repository URL.'), file=sys.stderr); return 1
+    build_deps = build_deps or []
+    for dep in build_deps:
+        if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*', dep):
+            print(tr('Nieprawidłowa nazwa zależności: ', 'Invalid dependency name: ') + dep, file=sys.stderr); return 1
+    detected = detected_dependencies(root / 'source')
+    dep_paths = []
+    for dep in dict.fromkeys(build_deps + detected):
+        explicit = dep in build_deps
+        print(tr(f'Sprawdzam zależność: {dep}', f'Checking dependency: {dep}'), flush=True)
+        try:
+            names = [dep] if explicit or dep.lower() == dep else [dep, dep.lower()]
+            for name in names:
+                result = subprocess.run(['nix', 'build', '--no-link', '--print-out-paths', 'nixpkgs#' + name], text=True, capture_output=True, check=False)
+                if not result.returncode: break
+        except OSError as exc:
+            print(str(exc), file=sys.stderr); return 1
+        if result.returncode:
+            if explicit:
+                print(result.stderr, file=sys.stderr); return result.returncode
+            print(tr(f'Nie znaleziono {dep} pod tą nazwą w nixpkgs. Może być potrzebna inna nazwa.', f'{dep} was not found under that name in nixpkgs. It may have a different name.'), file=sys.stderr)
+            continue
+        for path in result.stdout.splitlines():
+            if path.startswith('/nix/store/') and path not in dep_paths: dep_paths.append(path)
+        # Development files are often a separate output in Nixpkgs.
+        outputs = subprocess.run(['nix', 'eval', '--json', 'nixpkgs#' + name + '.outputs'], text=True, capture_output=True, check=False)
+        try: has_dev = outputs.returncode == 0 and 'dev' in json.loads(outputs.stdout)
+        except (ValueError, TypeError): has_dev = False
+        if has_dev:
+            dev = subprocess.run(['nix', 'build', '--no-link', '--print-out-paths', 'nixpkgs#' + name + '.dev'], text=True, capture_output=True, check=False)
+            if dev.returncode:
+                print(dev.stderr, file=sys.stderr); return dev.returncode
+            for path in dev.stdout.splitlines():
+                if path.startswith('/nix/store/') and path not in dep_paths: dep_paths.append(path)
+    (root / 'dependencies').write_text('\n'.join(dep_paths))
     helper = os.environ.get('NPT_GET_SOURCE_BUILDER', str(Path(__file__).resolve().with_name('source_build.py')))
     print(tr(f'Źródła i wynik budowania: {root}', f'Source and build output: {root}'), flush=True)
     print(tr('Programy projektu zostaną uruchomione podczas budowania.', 'Project build commands will be executed.'), flush=True)
@@ -441,6 +489,7 @@ def main():
             q.add_argument('--disable-service', action='append', default=[], metavar='UNIT', help=tr('wyłącz automatyczne uruchamianie usługi użytkownika', 'disable a user service at login'))
     build = sub.add_parser('build', help=tr('zbuduj projekt ze źródeł', 'build a project from source'))
     build.add_argument('source')
+    build.add_argument('--build-dep', action='append', default=[], metavar='PACKAGE', help=tr('dodaj zależność z nixpkgs do kompilacji', 'add a nixpkgs build dependency'))
     system = sub.add_parser('system', help=tr('przygotuj zmiany systemowe do przejrzenia', 'prepare system changes for review'))
     system.add_argument('action', choices=['plan', 'upgrade-plan'])
     system.add_argument('package', nargs='?', choices=['fenrir', 'espeakup'])
@@ -457,7 +506,7 @@ def main():
     svc.add_argument('unit')
     a = p.parse_args()
     if a.command == 'build':
-        return build_package(a.source)
+        return build_package(a.source, a.build_dep)
     if a.command in ('install', 'add'):
         units = a.enable_service + a.disable_service
         if any(not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.@:-]*\.service', unit) for unit in units) or set(a.enable_service) & set(a.disable_service):

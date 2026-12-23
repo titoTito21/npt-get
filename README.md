@@ -45,6 +45,8 @@ npt-get build ./my-project
 
 A bare name searches GitHub and asks you to choose a repository. The command copies or clones the source into a private build directory, detects CMake, Meson, configure or Make, and runs its build commands. Nix supplies common build tools; the project does not need a Nix expression. The path to the source and build output is printed. After a successful build, npt-get asks whether to install the result to the user Nix profile. The project must support staged installation into `DESTDIR`; some projects require manual installation.
 
+npt-get looks for literal dependency declarations in the top-level CMake and Meson files and tries to add packages with matching nixpkgs names to the build environment. You can add a dependency explicitly with `--build-dep PACKAGE`, repeatable for multiple packages. Dependencies are used for the build and are not installed into the user profile.
+
 Projects may need other dependencies or custom build steps. In that case the automatic build can fail and the project instructions must be followed. Build commands execute code from the project; review the source before building.
 
 ## Other commands

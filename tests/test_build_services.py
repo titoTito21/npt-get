@@ -38,6 +38,13 @@ class NewFeaturesTests(unittest.TestCase):
             self.assertEqual(run.call_args_list[0].args[0][:5], ['git', 'clone', '--depth', '1', '--'])
             self.assertEqual(run.call_args_list[1].args[0][:2], ['nix', 'shell'])
 
+    def test_detects_literal_build_dependencies(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder)
+            (source / 'meson.build').write_text("dependency('zlib')\ndependency(variable)\n")
+            (source / 'CMakeLists.txt').write_text('find_package(ZLIB REQUIRED)\n')
+            self.assertEqual(m.detected_dependencies(source), ['zlib', 'ZLIB'])
+
     def test_services_do_not_start_or_stop(self):
         with patch.object(m, 'run', return_value=0) as run:
             self.assertEqual(m.configure_user_services(['one.service'], ['two.service']), 0)
