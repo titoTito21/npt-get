@@ -110,9 +110,58 @@ class NewFeaturesTests(unittest.TestCase):
                 self.assertIn('"zlib"', recipe)
                 Path(args[-1]).symlink_to('/nix/store/example-output')
                 return 0
-            with patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m, 'run', side_effect=fake_run) as run, patch('builtins.input', return_value='n'):
+            with patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m, 'run', side_effect=fake_run) as run, patch.object(m, 'arch_archive_dependencies', return_value=[]), patch('builtins.input', return_value='n'):
                 self.assertEqual(m.convert_arch_archive(str(archive), ['zlib']), 0)
                 self.assertEqual(run.call_count, 1)
+
+    def test_source_install_generates_nix_expression(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            staged = root / 'stage/usr'
+            staged.mkdir(parents=True)
+            def fake_run(args):
+                self.assertIn('pkgs.runCommand', Path(args[3]).read_text())
+                self.assertIn('./stage/usr', Path(args[3]).read_text())
+                Path(args[-1]).symlink_to('/nix/store/example-output')
+                return 0
+            with patch.object(m, 'run', side_effect=fake_run):
+                self.assertEqual(m.package_staged_output(root, staged, 'demo'), '/nix/store/example-output')
+
+    def test_archive_metadata_parser_reads_dependencies(self):
+        metadata = 'pkgname = demo\ndepend = zlib>=1.2\ndepend = gcc-libs\n'
+        result = unittest.mock.Mock(returncode=0, stdout=metadata, stderr='')
+        with patch.object(m.subprocess, 'run', return_value=result):
+            self.assertEqual(m.arch_archive_dependencies(Path('/tmp/demo.pkg.tar.zst')), ['zlib', 'gcc-libs'])
+
+    def test_build_routes_arch_archive_to_converter(self):
+        with tempfile.TemporaryDirectory() as folder:
+            archive = Path(folder) / 'demo.pkg.tar.zst'
+            archive.write_bytes(b'archive')
+            with patch.object(m, 'convert_arch_archive', return_value=0) as convert:
+                self.assertEqual(m.build_package(str(archive)), 0)
+                convert.assert_called_once_with(str(archive), [])
+
+    def test_converter_adds_declared_nix_dependencies(self):
+        with tempfile.TemporaryDirectory() as folder:
+            archive = Path(folder) / 'example.pkg.tar.zst'
+            archive.write_bytes(b'archive')
+            result = unittest.mock.Mock(returncode=0, stdout='/nix/store/example-zlib', stderr='')
+            def fake_run(args):
+                self.assertIn('"zlib"', Path(args[3]).read_text())
+                Path(args[-1]).symlink_to('/nix/store/example-output')
+                return 0
+            with patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m, 'arch_archive_dependencies', return_value=['zlib']), patch.object(m.subprocess, 'run', return_value=result) as evaluate, patch.object(m, 'run', side_effect=fake_run), patch('builtins.input', return_value='n'):
+                self.assertEqual(m.convert_arch_archive(str(archive), []), 0)
+                evaluate.assert_called_once_with(['nix', 'eval', '--raw', 'nixpkgs#zlib.outPath'], text=True, capture_output=True, check=False)
+
+    def test_converter_stops_on_missing_dependency(self):
+        with tempfile.TemporaryDirectory() as folder:
+            archive = Path(folder) / 'example.pkg.tar.zst'
+            archive.write_bytes(b'archive')
+            result = unittest.mock.Mock(returncode=1, stdout='', stderr='not found')
+            with patch.object(m, 'arch_archive_dependencies', return_value=['missing-lib']), patch.object(m.subprocess, 'run', return_value=result), patch.object(m, 'run') as run:
+                self.assertEqual(m.convert_arch_archive(str(archive), []), 1)
+                run.assert_not_called()
 
     def test_converter_rejects_invalid_dependency_before_build(self):
         with tempfile.TemporaryDirectory() as folder:

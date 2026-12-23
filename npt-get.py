@@ -57,6 +57,29 @@ def aur_loader_path():
     return next((p for p in result.stdout.splitlines() if p.startswith('/nix/store/')), None)
 
 
+def package_staged_output(root, content, name):
+    """Generate and build a Nix expression for the already-built files."""
+    relative = content.relative_to(root).as_posix()
+    if relative not in ('stage/usr', 'stage/usr/local'):
+        print(tr('Nieprawidłowy katalog pakietu.', 'Invalid package staging directory.'), file=sys.stderr); return None
+    package_name = 'npt-' + (re.sub(r'[^A-Za-z0-9+._-]+', '-', name).strip('-') or 'package')
+    expression = """{ pkgs ? import <nixpkgs> {} }:
+pkgs.runCommand PACKAGE { src = ./SOURCE; } ''
+  mkdir -p "$out"
+  cp -a "$src/." "$out/"
+''
+""".replace('PACKAGE', json.dumps(package_name)).replace('SOURCE', relative)
+    recipe = root / 'npt-package.nix'
+    recipe.write_text(expression)
+    link = root / 'nix-result'
+    print(tr(f'Tworzę pakiet Nix: {name}', f'Creating Nix package: {name}'), flush=True)
+    if run(['nix', 'build', '--file', str(recipe), '--out-link', str(link)]): return None
+    if not link.is_symlink():
+        print(tr('Nie znaleziono wyniku Nix.', 'Nix build output was not found.'), file=sys.stderr); return None
+    store = str(link.resolve())
+    return store if store.startswith('/nix/store/') else None
+
+
 def build_aur_dependency(name, parent, helper, active, cache):
     """Build an AUR dependency and return store paths for its full dependency graph."""
     if name in cache: return cache[name]
@@ -105,10 +128,8 @@ def build_aur_dependency(name, parent, helper, active, cache):
         content = next((p for p in (stage / 'usr/local', stage / 'usr') if p.is_dir() and any(p.iterdir())), None)
         if content is None:
             print(tr(f'Brak plików instalacyjnych zależności {name}.', f'No installable files for dependency {name}.'), file=sys.stderr); return None
-        result = subprocess.run(['nix', 'store', 'add-path', str(content)], text=True, capture_output=True, check=False)
-        store = result.stdout.strip()
-        if result.returncode or not store.startswith('/nix/store/') or '\n' in store:
-            print(result.stderr, file=sys.stderr); return None
+        store = package_staged_output(root, content, name)
+        if store is None: return None
         cache[name] = [*paths, store]
         return cache[name]
     finally:
@@ -121,6 +142,8 @@ def build_package(source, build_deps=None, source_kind="auto"):
         print(tr('Nieprawidłowe źródło.', 'Invalid source.'), file=sys.stderr); return 1
     display_name = Path(source.rstrip('/')).name.removesuffix('.git')
     local = Path(source).expanduser()
+    if local.is_file() and '.pkg.tar' in local.name:
+        return convert_arch_archive(str(local), build_deps or [])
     if not local.exists() and re.fullmatch(r'[A-Za-z0-9_.-]+', source):
         sources = ('aur', 'github', 'gitlab') if source_kind == 'auto' else (source_kind,)
         items = []
@@ -261,16 +284,24 @@ def build_package(source, build_deps=None, source_kind="auto"):
     content = next((p for p in candidates if p.is_dir() and any(p.iterdir())), None)
     if content is None:
         print(tr('Projekt nie umieścił plików w katalogu instalacji. Sprawdź instrukcję projektu.', 'The project did not place files in the installation directory. Check its instructions.'), file=sys.stderr); return 1
-    try:
-        result = subprocess.run(['nix', 'store', 'add-path', str(content)], text=True, capture_output=True, check=False)
-    except OSError as exc:
-        print(str(exc), file=sys.stderr); return 1
-    if result.returncode:
-        print(result.stderr, file=sys.stderr); return result.returncode
-    store_path = result.stdout.strip()
-    if not store_path.startswith('/nix/store/') or '\n' in store_path:
-        print(tr('Nieprawidłowa ścieżka wyniku Nix.', 'Invalid Nix store result.'), file=sys.stderr); return 1
+    store_path = package_staged_output(root, content, display_name)
+    if store_path is None: return 1
     return run(['nix', 'profile', 'add', store_path])
+
+
+def arch_archive_dependencies(path):
+    """Read package metadata without extracting files to the user's filesystem."""
+    for member in ('.PKGINFO', './.PKGINFO'):
+        result = subprocess.run(['bsdtar', '-xOf', str(path), member], text=True,
+                                capture_output=True, check=False)
+        if result.returncode == 0:
+            found = []
+            for line in result.stdout.splitlines():
+                match = re.match(r'^\s*depend\s*=\s*([A-Za-z0-9_+@.:-]+)', line)
+                if match and match.group(1) not in found:
+                    found.append(match.group(1))
+            return found
+    return None
 
 
 def convert_arch_archive(archive, dependencies):
@@ -279,14 +310,47 @@ def convert_arch_archive(archive, dependencies):
     if not path.is_file() or '.pkg.tar' not in path.name:
         print(tr('Podaj istniejące archiwum pakietu Arch (.pkg.tar.*).', 'Provide an existing Arch package archive (.pkg.tar.*).'), file=sys.stderr)
         return 1
-    if any(not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_+-]*', dep) for dep in dependencies):
+    if any(not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_+.-]*', dep) or '..' in dep for dep in dependencies):
         print(tr('Nieprawidłowa nazwa zależności.', 'Invalid dependency name.'), file=sys.stderr)
+        return 1
+    try:
+        declared = arch_archive_dependencies(path)
+    except OSError as exc:
+        print(tr(f'Nie udało się odczytać pakietu: {exc}', f'Could not read the package: {exc}'), file=sys.stderr)
+        return 1
+    if declared is None:
+        print(tr('Brak metadanych .PKGINFO; nie można sprawdzić zależności.', 'No .PKGINFO metadata; dependencies cannot be checked.'), file=sys.stderr)
+        return 1
+    aliases = {'gcc-libs': 'stdenv.cc.cc.lib'}
+    resolved = list(dependencies)
+    missing = []
+    for dep in declared:
+        attr = aliases.get(dep, dep)
+        if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_+.-]*', attr) or '..' in attr:
+            missing.append(dep)
+            continue
+        if attr in resolved:
+            continue
+        try:
+            result = subprocess.run(['nix', 'eval', '--raw', 'nixpkgs#' + attr + '.outPath'],
+                                    text=True, capture_output=True, check=False)
+        except OSError as exc:
+            print(str(exc), file=sys.stderr); return 1
+        if result.returncode or not result.stdout.startswith('/nix/store/'):
+            missing.append(dep)
+        else:
+            resolved.append(attr)
+    if missing:
+        print(tr('Nie znaleziono zależności w nixpkgs: ', 'Dependencies not found in nixpkgs: ') + ', '.join(missing), file=sys.stderr)
+        print(tr('Konwersja wymaga ręcznego dopasowania tych zależności.', 'These dependencies need manual mapping before conversion.'), file=sys.stderr)
         return 1
     state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'npt-get/conversions'
     state.mkdir(parents=True, mode=0o700, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix='arch-', dir=state))
     shutil.copyfile(path, folder / 'source.pkg')
-    inputs = ' '.join('(builtins.getAttr ' + json.dumps(dep) + ' pkgs)' for dep in dict.fromkeys(dependencies))
+    inputs = ' '.join(
+        '(pkgs.lib.attrByPath [ ' + ' '.join(json.dumps(part) for part in dep.split('.')) + ' ] (throw "Missing package") pkgs)'
+        for dep in dict.fromkeys(resolved))
     package_name = 'arch-' + (re.sub(r'[^A-Za-z0-9+._-]+', '-', path.name.split('.pkg.tar', 1)[0]).strip('-') or 'package')
     expression = '''{ pkgs ? import <nixpkgs> {} }:
 pkgs.stdenv.mkDerivation {
@@ -326,7 +390,7 @@ pkgs.stdenv.mkDerivation {
     recipe.write_text(expression)
     result_link = folder / 'result'
     print(tr(f'Przepis konwersji: {recipe}', f'Conversion expression: {recipe}'), flush=True)
-    print(tr('Buduję pakiet Nix. Brakujące biblioteki można podać przez --dep.', 'Building the Nix package. Supply missing libraries with --dep.'), flush=True)
+    print(tr('Buduję pakiet Nix z wykrytymi zależnościami.', 'Building the Nix package with detected dependencies.'), flush=True)
     code = run(['nix', 'build', '--file', str(recipe), '--out-link', str(result_link)])
     if code: return code
     if not result_link.is_symlink():

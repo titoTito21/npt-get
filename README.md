@@ -47,7 +47,7 @@ npt-get build https://example.com/REPOSITORY.git
 npt-get build ./my-project
 ```
 
-A bare name searches AUR, GitHub and GitLab.com and asks you to choose a result. Use `--source github`, `--source gitlab` or `--source aur` to search just one source. The command copies or clones the source into a private build directory, detects CMake, Meson, configure or Make, and runs its build commands. Nix automatically supplies build tools including Meson, Make and Autotools; the project does not need a Nix expression. For an Autotools project with configure.ac or configure.in, npt-get generates the configure script and Makefile when needed. A project still needs its own build files. The path to the source and build output is printed. After a successful build, npt-get asks whether to install the result to the user Nix profile. The project must support staged installation into `DESTDIR`; some projects require manual installation.
+A bare name searches AUR, GitHub and GitLab.com and asks you to choose a result. Use `--source github`, `--source gitlab` or `--source aur` to search just one source. The command copies or clones the source into a private build directory, detects CMake, Meson, configure or Make, and runs its build commands. Nix automatically supplies build tools including Meson, Make and Autotools; the project does not need a Nix expression. For an Autotools project with configure.ac or configure.in, npt-get generates the configure script and Makefile when needed. A project still needs its own build files. The path to the source and build output is printed. After a successful build, npt-get asks whether to install the result to the user Nix profile. If accepted, it generates a Nix expression for the built files and builds the resulting Nix package. The expression packages the already-built files, not a reproducible build from source. The project must support staged installation into `DESTDIR`; some projects require manual installation.
 
 AUR packages use makepkg in a Nix environment, not an Arch system. npt-get attempts to match dependencies in `.SRCINFO` to nixpkgs; If a declared dependency is not found in nixpkgs, npt-get attempts to fetch and build it from AUR, including its dependencies. Cycles and missing dependencies stop the build. makepkg does not verify dependencies against an Arch database. Version constraints, virtual or split packages, differently named dependencies, Arch-specific paths, install scripts and binary compatibility can require manual work. Not every AUR package can be installed correctly on NixOS. Only files under `usr` are considered for profile installation.
 
@@ -58,11 +58,11 @@ Projects may need other dependencies or custom build steps. In that case the aut
 ## Convert an Arch package
 
 ```sh
-npt-get convert-arch ./example.pkg.tar.zst
+npt-get build ./example.pkg.tar.zst
 npt-get convert-arch ./example.pkg.tar.zst --dep openssl
 ```
 
-This experimental command builds a Nix derivation from a local Arch binary package archive. It copies files under `usr`, patches supported ELF binaries with Nix libraries and asks before installing the result. Add required nixpkgs libraries with `--dep`; this can be repeated. The build fails if required libraries cannot be resolved. Packages with files outside `usr`, install scripts or links outside the package require manual work. The command does not convert arbitrary PKGBUILD scripts or configure services and cannot guarantee that every Arch package will work on NixOS.
+This experimental command builds a Nix derivation from a local Arch binary package archive. It copies files under `usr`, patches supported ELF binaries with Nix libraries and asks before installing the result. It reads declared runtime dependencies from `.PKGINFO` and tries to resolve their names in nixpkgs. Add other required nixpkgs libraries with `--dep`; this can be repeated. Version constraints and differently named or virtual dependencies are not resolved automatically. The build fails if required libraries cannot be resolved. Packages with files outside `usr`, install scripts or links outside the package require manual work. The command does not convert arbitrary PKGBUILD scripts or configure services and cannot guarantee that every Arch package will work on NixOS.
 
 ## Other commands
 
