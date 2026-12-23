@@ -57,18 +57,115 @@ def aur_loader_path():
     return next((p for p in result.stdout.splitlines() if p.startswith('/nix/store/')), None)
 
 
-def package_staged_output(root, content, name):
+def parse_arch_install_script(script):
+    """Translate a small, explicit subset of Arch install hooks without executing shell."""
+    actions, messages = set(), []
+    upgrade_actions = set()
+    function = None
+    for number, line in enumerate(script.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        if function is None and re.fullmatch(r'(?:function\s+)?(?:post_install|post_upgrade)\s*\(\s*\)\s*\{\s*(?::|true|return\s+0)\s*;?\s*\}', line):
+            continue
+        header = re.fullmatch(r'(?:function\s+)?(post_install|post_upgrade)\s*\(\s*\)\s*\{', line)
+        if header and function is None:
+            function = header.group(1)
+            continue
+        if line == '}' and function:
+            function = None
+            continue
+        if not function:
+            raise ValueError(f'{number}: {line}')
+        try:
+            tokens = shlex.split(line.removesuffix(';'), comments=True, posix=True)
+        except ValueError:
+            raise ValueError(f'{number}: {line}') from None
+        if not tokens:
+            continue
+        if tokens in ([':'], ['true'], ['return', '0']):
+            continue
+        if tokens[0] == 'echo' and not any('$' in item or '`' in item for item in tokens):
+            if function != 'post_install' or (len(tokens) > 1 and tokens[1].startswith('-')) or any(any(c in item for c in ';|&><') for item in tokens):
+                raise ValueError(f'{number}: {line}')
+            messages.append(' '.join(tokens[1:]))
+            continue
+        executable = tokens[0]
+        if executable in ('update-desktop-database', '/usr/bin/update-desktop-database'):
+            if all(x in ('-q', '--quiet', '/usr/share/applications') for x in tokens[1:]):
+                (upgrade_actions if function == 'post_upgrade' else actions).add('desktop')
+                continue
+        if executable in ('glib-compile-schemas', '/usr/bin/glib-compile-schemas'):
+            if tokens[1:] == ['/usr/share/glib-2.0/schemas']:
+                (upgrade_actions if function == 'post_upgrade' else actions).add('schemas')
+                continue
+        if executable in ('update-mime-database', '/usr/bin/update-mime-database'):
+            if tokens[1:] == ['/usr/share/mime']:
+                (upgrade_actions if function == 'post_upgrade' else actions).add('mime')
+                continue
+        raise ValueError(f'{number}: {line}')
+    if function is not None:
+        raise ValueError('incomplete function')
+    if not upgrade_actions.issubset(actions):
+        raise ValueError('upgrade hook differs from install hook')
+    return actions, messages
+
+
+def arch_install_plan(archives):
+    actions, messages = set(), []
+    for archive in archives:
+        try:
+            script = read_arch_member(archive, '.INSTALL')
+        except (OSError, ValueError) as exc:
+            print(tr(f'Nie udało się sprawdzić skryptu instalacyjnego: {exc}', f'Could not inspect install script: {exc}'), file=sys.stderr)
+            return None
+        if script is None:
+            continue
+        try:
+            found, notes = parse_arch_install_script(script)
+        except ValueError as exc:
+            print(tr(f'Nie można automatycznie przetłumaczyć skryptu instalacyjnego: {exc}', f'Cannot automatically translate install script: {exc}'), file=sys.stderr)
+            return None
+        actions.update(found)
+        messages.extend(notes)
+    return actions, list(dict.fromkeys(messages))
+
+
+def nix_install_actions(actions):
+    inputs, commands = [], []
+    if 'desktop' in actions:
+        inputs.append('pkgs.desktop-file-utils')
+        commands.append('test -d "$out/share/applications"; update-desktop-database -q "$out/share/applications"')
+    if 'schemas' in actions:
+        inputs.append('pkgs.glib')
+        commands.append('test -d "$out/share/glib-2.0/schemas"; glib-compile-schemas "$out/share/glib-2.0/schemas"')
+    if 'mime' in actions:
+        inputs.append('pkgs.shared-mime-info')
+        commands.append('test -d "$out/share/mime"; update-mime-database "$out/share/mime"')
+    return ' '.join(inputs), '\n    '.join(commands)
+
+
+def show_install_messages(messages):
+    for message in messages:
+        print(message, flush=True)
+
+
+
+def package_staged_output(root, content, name, actions=()):
     """Generate and build a Nix expression for the already-built files."""
     relative = content.relative_to(root).as_posix()
     if relative not in ('stage/usr', 'stage/usr/local'):
         print(tr('Nieprawidłowy katalog pakietu.', 'Invalid package staging directory.'), file=sys.stderr); return None
     package_name = 'npt-' + (re.sub(r'[^A-Za-z0-9+._-]+', '-', name).strip('-') or 'package')
+    inputs, commands = nix_install_actions(actions)
     expression = """{ pkgs ? import <nixpkgs> {} }:
-pkgs.runCommand PACKAGE { src = ./SOURCE; } ''
+pkgs.runCommand PACKAGE { src = ./SOURCE; nativeBuildInputs = [ INPUTS ]; } ''
   mkdir -p "$out"
   cp -a "$src/." "$out/"
+  chmod -R u+w "$out"
+  COMMANDS
 ''
-""".replace('PACKAGE', json.dumps(package_name)).replace('SOURCE', relative)
+""".replace('PACKAGE', json.dumps(package_name)).replace('SOURCE', relative).replace('INPUTS', inputs).replace('COMMANDS', commands)
     recipe = root / 'npt-package.nix'
     recipe.write_text(expression)
     link = root / 'nix-result'
@@ -123,13 +220,17 @@ def build_aur_dependency(name, parent, helper, active, cache):
         (root / 'dependencies').write_text('\n'.join(paths))
         command = source_build_command(root, helper)
         print(tr(f'Buduję zależność AUR: {name}', f'Building AUR dependency: {name}'), flush=True)
-        if run(command) or run(command + ['install']): return None
+        if run(command): return None
+        plan = arch_install_plan(sorted((root / 'packages').glob('*.pkg.tar.*')))
+        if plan is None or run(command + ['install']): return None
+        actions, messages = plan
         stage = root / 'stage'
         content = next((p for p in (stage / 'usr/local', stage / 'usr') if p.is_dir() and any(p.iterdir())), None)
         if content is None:
             print(tr(f'Brak plików instalacyjnych zależności {name}.', f'No installable files for dependency {name}.'), file=sys.stderr); return None
-        store = package_staged_output(root, content, name)
+        store = package_staged_output(root, content, name, actions)
         if store is None: return None
+        show_install_messages(messages)
         cache[name] = [*paths, store]
         return cache[name]
     finally:
@@ -270,6 +371,11 @@ def build_package(source, build_deps=None, source_kind="auto"):
     command = source_build_command(root, helper)
     code = run(command)
     if code: return code
+    actions, messages = set(), []
+    if (root / 'source/PKGBUILD').is_file():
+        plan = arch_install_plan(sorted((root / 'packages').glob('*.pkg.tar.*')))
+        if plan is None: return 1
+        actions, messages = plan
     while True:
         try:
             answer = input(tr(f'Czy chcesz zainstalować zbudowany pakiet {display_name}? [t/n] ', f'Do you want to install the built package {display_name}? [y/n] ')).strip().lower()
@@ -284,24 +390,38 @@ def build_package(source, build_deps=None, source_kind="auto"):
     content = next((p for p in candidates if p.is_dir() and any(p.iterdir())), None)
     if content is None:
         print(tr('Projekt nie umieścił plików w katalogu instalacji. Sprawdź instrukcję projektu.', 'The project did not place files in the installation directory. Check its instructions.'), file=sys.stderr); return 1
-    store_path = package_staged_output(root, content, display_name)
+    store_path = package_staged_output(root, content, display_name, actions)
     if store_path is None: return 1
-    return run(['nix', 'profile', 'add', store_path])
+    code = run(['nix', 'profile', 'add', store_path])
+    if not code: show_install_messages(messages)
+    return code
+
+
+def read_arch_member(path, name):
+    for member in (name, './' + name):
+        result = subprocess.run(['bsdtar', '-xOf', str(path), member], text=True,
+                                capture_output=True, check=False)
+        if result.returncode == 0:
+            return result.stdout
+    listing = subprocess.run(['bsdtar', '-tf', str(path)], text=True,
+                             capture_output=True, check=False)
+    if listing.returncode:
+        raise ValueError('cannot list package archive')
+    if any(entry.removeprefix('./') == name for entry in listing.stdout.splitlines()):
+        raise ValueError(f'cannot read {name}')
+    return None
 
 
 def arch_archive_dependencies(path):
     """Read package metadata without extracting files to the user's filesystem."""
-    for member in ('.PKGINFO', './.PKGINFO'):
-        result = subprocess.run(['bsdtar', '-xOf', str(path), member], text=True,
-                                capture_output=True, check=False)
-        if result.returncode == 0:
-            found = []
-            for line in result.stdout.splitlines():
-                match = re.match(r'^\s*depend\s*=\s*([A-Za-z0-9_+@.:-]+)', line)
-                if match and match.group(1) not in found:
-                    found.append(match.group(1))
-            return found
-    return None
+    metadata = read_arch_member(path, '.PKGINFO')
+    if metadata is None: return None
+    found = []
+    for line in metadata.splitlines():
+        match = re.match(r'^\s*depend\s*=\s*([A-Za-z0-9_+@.:-]+)', line)
+        if match and match.group(1) not in found:
+            found.append(match.group(1))
+    return found
 
 
 def convert_arch_archive(archive, dependencies):
@@ -315,12 +435,15 @@ def convert_arch_archive(archive, dependencies):
         return 1
     try:
         declared = arch_archive_dependencies(path)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         print(tr(f'Nie udało się odczytać pakietu: {exc}', f'Could not read the package: {exc}'), file=sys.stderr)
         return 1
     if declared is None:
         print(tr('Brak metadanych .PKGINFO; nie można sprawdzić zależności.', 'No .PKGINFO metadata; dependencies cannot be checked.'), file=sys.stderr)
         return 1
+    plan = arch_install_plan([path])
+    if plan is None: return 1
+    actions, messages = plan
     aliases = {'gcc-libs': 'stdenv.cc.cc.lib'}
     resolved = list(dependencies)
     missing = []
@@ -351,6 +474,9 @@ def convert_arch_archive(archive, dependencies):
     inputs = ' '.join(
         '(pkgs.lib.attrByPath [ ' + ' '.join(json.dumps(part) for part in dep.split('.')) + ' ] (throw "Missing package") pkgs)'
         for dep in dict.fromkeys(resolved))
+    hook_inputs, _ = nix_install_actions(actions)
+    _, hook_commands = nix_install_actions(actions - {'desktop'})
+    _, post_commands = nix_install_actions(actions & {'desktop'})
     package_name = 'arch-' + (re.sub(r'[^A-Za-z0-9+._-]+', '-', path.name.split('.pkg.tar', 1)[0]).strip('-') or 'package')
     expression = '''{ pkgs ? import <nixpkgs> {} }:
 pkgs.stdenv.mkDerivation {
@@ -360,14 +486,17 @@ pkgs.stdenv.mkDerivation {
   dontUnpack = true;
   dontConfigure = true;
   dontBuild = true;
-  nativeBuildInputs = [ pkgs.libarchive pkgs.autoPatchelfHook ];
+  nativeBuildInputs = [ pkgs.libarchive pkgs.autoPatchelfHook HOOK_INPUTS ];
   buildInputs = [ pkgs.stdenv.cc.cc.lib pkgs.zlib INPUTS ];
+  postFixup = ''
+    POST_COMMANDS
+  '';
   installPhase = ''
     runHook preInstall
     bsdtar -tf "$src" > "$TMPDIR/entries"
     while IFS= read -r entry; do
       case "$entry" in
-        usr|usr/|usr/*|./usr|./usr/|./usr/*|.PKGINFO|./.PKGINFO|.BUILDINFO|./.BUILDINFO|.MTREE|./.MTREE) ;;
+        usr|usr/|usr/*|./usr|./usr/|./usr/*|.PKGINFO|./.PKGINFO|.BUILDINFO|./.BUILDINFO|.MTREE|./.MTREE|.INSTALL|./.INSTALL) ;;
         *) echo "Unsupported archive entry: $entry" >&2; exit 1 ;;
       esac
       case "$entry" in */../*|../*|*/..|/\u002a) echo "Unsafe archive entry: $entry" >&2; exit 1 ;; esac
@@ -382,10 +511,11 @@ pkgs.stdenv.mkDerivation {
       case "$resolved" in "$TMPDIR/extract/usr"/*) ;; *) echo "Link leaves package: $link" >&2; exit 1 ;; esac
     done < <(find "$TMPDIR/extract/usr" -type l -print0)
     cp -a "$TMPDIR/extract/usr/." "$out/"
+    HOOK_COMMANDS
     runHook postInstall
   '';
 }
-'''.replace('INPUTS', inputs).replace('PACKAGE_NAME', json.dumps(package_name))
+'''.replace('HOOK_INPUTS', hook_inputs).replace('HOOK_COMMANDS', hook_commands).replace('POST_COMMANDS', post_commands).replace('INPUTS', inputs).replace('PACKAGE_NAME', json.dumps(package_name))
     recipe = folder / 'package.nix'
     recipe.write_text(expression)
     result_link = folder / 'result'
@@ -401,7 +531,10 @@ pkgs.stdenv.mkDerivation {
         try: answer = input(tr(f'Czy zainstalować {path.name}? [t/n] ', f'Install {path.name}? [y/n] ')).strip().lower()
         except EOFError: return 0
         if answer == 'n': return 0
-        if answer == ('t' if polish() else 'y'): return run(['nix', 'profile', 'add', output])
+        if answer == ('t' if polish() else 'y'):
+            code = run(['nix', 'profile', 'add', output])
+            if not code: show_install_messages(messages)
+            return code
 
 
 

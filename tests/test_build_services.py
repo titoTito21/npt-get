@@ -110,7 +110,7 @@ class NewFeaturesTests(unittest.TestCase):
                 self.assertIn('"zlib"', recipe)
                 Path(args[-1]).symlink_to('/nix/store/example-output')
                 return 0
-            with patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m, 'run', side_effect=fake_run) as run, patch.object(m, 'arch_archive_dependencies', return_value=[]), patch('builtins.input', return_value='n'):
+            with patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m, 'run', side_effect=fake_run) as run, patch.object(m, 'arch_archive_dependencies', return_value=[]), patch.object(m, 'arch_install_plan', return_value=(set(), [])), patch('builtins.input', return_value='n'):
                 self.assertEqual(m.convert_arch_archive(str(archive), ['zlib']), 0)
                 self.assertEqual(run.call_count, 1)
 
@@ -133,6 +133,47 @@ class NewFeaturesTests(unittest.TestCase):
         with patch.object(m.subprocess, 'run', return_value=result):
             self.assertEqual(m.arch_archive_dependencies(Path('/tmp/demo.pkg.tar.zst')), ['zlib', 'gcc-libs'])
 
+    def test_install_script_translates_supported_cache_actions(self):
+        script = """post_install() {
+  update-desktop-database -q /usr/share/applications
+  glib-compile-schemas /usr/share/glib-2.0/schemas
+  update-mime-database /usr/share/mime;
+  echo 'Setup complete'
+}
+"""
+        actions, messages = m.parse_arch_install_script(script)
+        self.assertEqual(actions, {'desktop', 'schemas', 'mime'})
+        self.assertEqual(messages, ['Setup complete'])
+        inputs, commands = m.nix_install_actions(actions)
+        self.assertIn('pkgs.desktop-file-utils', inputs)
+        self.assertIn('$out/share/glib-2.0/schemas', commands)
+
+    def test_install_script_accepts_inline_noop(self):
+        self.assertEqual(m.parse_arch_install_script('post_install() { :; }'), (set(), []))
+
+    def test_archive_hook_read_errors_do_not_get_silently_ignored(self):
+        result = unittest.mock.Mock(returncode=1, stdout='', stderr='bad archive')
+        with patch.object(m.subprocess, 'run', return_value=result):
+            self.assertIsNone(m.arch_install_plan([Path('/tmp/bad.pkg.tar.zst')]))
+
+    def test_upgrade_hook_does_not_run_on_first_install(self):
+        script = 'post_upgrade() {\n update-desktop-database -q /usr/share/applications\n}\n'
+        with self.assertRaises(ValueError):
+            m.parse_arch_install_script(script)
+
+    def test_install_script_rejects_untranslated_commands(self):
+        for command in ('systemctl enable example.service', 'echo ok; systemctl restart x', 'echo $(touch /tmp/test)'):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                m.parse_arch_install_script('post_install() {\n' + command + '\n}\n')
+
+    def test_converter_does_not_run_unknown_install_script(self):
+        with tempfile.TemporaryDirectory() as folder:
+            archive = Path(folder) / 'example.pkg.tar.zst'
+            archive.write_bytes(b'archive')
+            with patch.object(m, 'arch_archive_dependencies', return_value=[]), patch.object(m, 'read_arch_member', return_value='post_install() {\n systemctl restart example.service\n}'), patch.object(m, 'run') as run:
+                self.assertEqual(m.convert_arch_archive(str(archive), []), 1)
+                run.assert_not_called()
+
     def test_build_routes_arch_archive_to_converter(self):
         with tempfile.TemporaryDirectory() as folder:
             archive = Path(folder) / 'demo.pkg.tar.zst'
@@ -150,7 +191,7 @@ class NewFeaturesTests(unittest.TestCase):
                 self.assertIn('"zlib"', Path(args[3]).read_text())
                 Path(args[-1]).symlink_to('/nix/store/example-output')
                 return 0
-            with patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m, 'arch_archive_dependencies', return_value=['zlib']), patch.object(m.subprocess, 'run', return_value=result) as evaluate, patch.object(m, 'run', side_effect=fake_run), patch('builtins.input', return_value='n'):
+            with patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m, 'arch_archive_dependencies', return_value=['zlib']), patch.object(m, 'arch_install_plan', return_value=(set(), [])), patch.object(m.subprocess, 'run', return_value=result) as evaluate, patch.object(m, 'run', side_effect=fake_run), patch('builtins.input', return_value='n'):
                 self.assertEqual(m.convert_arch_archive(str(archive), []), 0)
                 evaluate.assert_called_once_with(['nix', 'eval', '--raw', 'nixpkgs#zlib.outPath'], text=True, capture_output=True, check=False)
 
@@ -159,7 +200,7 @@ class NewFeaturesTests(unittest.TestCase):
             archive = Path(folder) / 'example.pkg.tar.zst'
             archive.write_bytes(b'archive')
             result = unittest.mock.Mock(returncode=1, stdout='', stderr='not found')
-            with patch.object(m, 'arch_archive_dependencies', return_value=['missing-lib']), patch.object(m.subprocess, 'run', return_value=result), patch.object(m, 'run') as run:
+            with patch.object(m, 'arch_archive_dependencies', return_value=['missing-lib']), patch.object(m, 'arch_install_plan', return_value=(set(), [])), patch.object(m.subprocess, 'run', return_value=result), patch.object(m, 'run') as run:
                 self.assertEqual(m.convert_arch_archive(str(archive), []), 1)
                 run.assert_not_called()
 
