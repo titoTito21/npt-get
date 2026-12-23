@@ -148,8 +148,43 @@ class NewFeaturesTests(unittest.TestCase):
         self.assertIn('pkgs.desktop-file-utils', inputs)
         self.assertIn('$out/share/glib-2.0/schemas', commands)
 
+    def test_icon_cache_and_upgrade_delegation(self):
+        script = """pre_install() { :; }
+post_install() {
+  gtk-update-icon-cache -qtf /usr/share/icons/hicolor
+}
+post_upgrade() { post_install "$1"; }
+"""
+        actions, messages = m.parse_arch_install_script(script)
+        self.assertEqual(actions, {'icons'})
+        self.assertEqual(messages, [])
+        inputs, commands = m.nix_install_actions(actions)
+        self.assertIn('pkgs.gtk3', inputs)
+        self.assertIn('$out/share/icons/hicolor', commands)
+
+    def test_upgrade_delegation_requires_install_function(self):
+        with self.assertRaises(ValueError):
+            m.parse_arch_install_script('post_upgrade() { post_install "$1"; }')
+
+    def test_unrecognised_hook_is_saved_for_review(self):
+        script = 'post_install() {\n systemctl restart example.service\n}\n'
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m, 'read_arch_member', return_value=script), patch.object(m, 'arch_hook_files', return_value=[]):
+            self.assertIsNone(m.arch_install_plan([Path('/tmp/example.pkg.tar.zst')]))
+            reports = list((Path(folder) / 'npt-get/hook-reviews').glob('*/arch.install'))
+            self.assertEqual(len(reports), 1)
+            self.assertEqual(reports[0].read_text(), script)
+
     def test_install_script_accepts_inline_noop(self):
         self.assertEqual(m.parse_arch_install_script('post_install() { :; }'), (set(), []))
+
+    def test_pacman_transaction_hooks_are_saved_and_not_executed(self):
+        hook = '[Trigger]\nOperation = Install\n[Action]\nExec = /usr/bin/true\n'
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m, 'arch_hook_files', return_value=['usr/share/libalpm/hooks/test.hook']), patch.object(m, 'read_arch_member', return_value=hook), patch.object(m, 'run') as run:
+            self.assertIsNone(m.arch_install_plan([Path('/tmp/example.pkg.tar.zst')]))
+            reports = list((Path(folder) / 'npt-get/hook-reviews').glob('*/transaction.hook'))
+            self.assertEqual(len(reports), 1)
+            self.assertEqual(reports[0].read_text(), hook)
+            run.assert_not_called()
 
     def test_archive_hook_read_errors_do_not_get_silently_ignored(self):
         result = unittest.mock.Mock(returncode=1, stdout='', stderr='bad archive')
@@ -170,7 +205,7 @@ class NewFeaturesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             archive = Path(folder) / 'example.pkg.tar.zst'
             archive.write_bytes(b'archive')
-            with patch.object(m, 'arch_archive_dependencies', return_value=[]), patch.object(m, 'read_arch_member', return_value='post_install() {\n systemctl restart example.service\n}'), patch.object(m, 'run') as run:
+            with patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m, 'arch_archive_dependencies', return_value=[]), patch.object(m, 'arch_hook_files', return_value=[]), patch.object(m, 'read_arch_member', return_value='post_install() {\n systemctl restart example.service\n}'), patch.object(m, 'run') as run:
                 self.assertEqual(m.convert_arch_archive(str(archive), []), 1)
                 run.assert_not_called()
 

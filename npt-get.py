@@ -62,15 +62,23 @@ def parse_arch_install_script(script):
     actions, messages = set(), []
     upgrade_actions = set()
     function = None
+    delegates_install = False
+    seen_install = False
+    lifecycle = r'(?:pre_install|post_install|pre_upgrade|post_upgrade|pre_remove|post_remove)'
     for number, line in enumerate(script.splitlines(), 1):
         line = line.strip()
         if not line or line.startswith('#'):
             continue
-        if function is None and re.fullmatch(r'(?:function\s+)?(?:post_install|post_upgrade)\s*\(\s*\)\s*\{\s*(?::|true|return\s+0)\s*;?\s*\}', line):
+        if function is None and re.fullmatch(r'(?:function\s+)?' + lifecycle + r'\s*\(\s*\)\s*\{\s*(?::|true|return\s+0)\s*;?\s*\}', line):
+            if re.match(r'(?:function\s+)?post_install\b', line): seen_install = True
             continue
-        header = re.fullmatch(r'(?:function\s+)?(post_install|post_upgrade)\s*\(\s*\)\s*\{', line)
+        if function is None and re.fullmatch(r'post_upgrade\s*\(\s*\)\s*\{\s*post_install\s+(?:"\$1"|\$1)\s*;?\s*\}', line):
+            delegates_install = True
+            continue
+        header = re.fullmatch(r'(?:function\s+)?(' + lifecycle + r')\s*\(\s*\)\s*\{', line)
         if header and function is None:
             function = header.group(1)
+            if function == 'post_install': seen_install = True
             continue
         if line == '}' and function:
             function = None
@@ -85,6 +93,11 @@ def parse_arch_install_script(script):
             continue
         if tokens in ([':'], ['true'], ['return', '0']):
             continue
+        if function == 'post_upgrade' and tokens == ['post_install', '$1']:
+            delegates_install = True
+            continue
+        if function not in ('post_install', 'post_upgrade'):
+            raise ValueError(f'{number}: {line}')
         if tokens[0] == 'echo' and not any('$' in item or '`' in item for item in tokens):
             if function != 'post_install' or (len(tokens) > 1 and tokens[1].startswith('-')) or any(any(c in item for c in ';|&><') for item in tokens):
                 raise ValueError(f'{number}: {line}')
@@ -103,18 +116,59 @@ def parse_arch_install_script(script):
             if tokens[1:] == ['/usr/share/mime']:
                 (upgrade_actions if function == 'post_upgrade' else actions).add('mime')
                 continue
+        if executable in ('gtk-update-icon-cache', '/usr/bin/gtk-update-icon-cache'):
+            flags = [value for value in tokens[1:] if value.startswith('-')]
+            paths = [value for value in tokens[1:] if not value.startswith('-')]
+            if paths == ['/usr/share/icons/hicolor'] and all(
+                re.fullmatch(r'-[qft]+', flag) or flag in ('--force', '--quiet', '--ignore-theme-index')
+                for flag in flags
+            ):
+                (upgrade_actions if function == 'post_upgrade' else actions).add('icons')
+                continue
         raise ValueError(f'{number}: {line}')
     if function is not None:
         raise ValueError('incomplete function')
+    if delegates_install and not seen_install:
+        raise ValueError('post_install is not defined')
+    if delegates_install and messages:
+        raise ValueError('upgrade hook repeats install messages')
     if not upgrade_actions.issubset(actions):
         raise ValueError('upgrade hook differs from install hook')
     return actions, messages
+
+
+def save_hook_review(text, filename='arch.install'):
+    state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'npt-get/hook-reviews'
+    state.mkdir(parents=True, mode=0o700, exist_ok=True)
+    folder = Path(tempfile.mkdtemp(prefix='review-', dir=state))
+    saved = folder / filename
+    saved.write_text(text)
+    return saved
+
+
+def arch_hook_files(archive):
+    listing = subprocess.run(['bsdtar', '-tf', str(archive)], text=True,
+                             capture_output=True, check=False)
+    if listing.returncode:
+        raise ValueError('cannot list package archive')
+    return [entry for entry in listing.stdout.splitlines()
+            if entry.removeprefix('./').startswith(('usr/share/libalpm/hooks/', 'etc/pacman.d/hooks/'))
+            and entry.endswith('.hook')]
 
 
 def arch_install_plan(archives):
     actions, messages = set(), []
     for archive in archives:
         try:
+            hooks = arch_hook_files(archive)
+            if hooks:
+                for hook in hooks:
+                    text = read_arch_member(archive, hook.removeprefix('./'))
+                    if text is None:
+                        raise ValueError(f'cannot read {hook}')
+                    saved = save_hook_review(text, 'transaction.hook')
+                    print(tr(f'Hak pacmana wymaga osobnej konfiguracji NixOS. Zapisano: {saved}', f'Pacman transaction hook needs separate NixOS configuration. Saved: {saved}'), file=sys.stderr)
+                return None
             script = read_arch_member(archive, '.INSTALL')
         except (OSError, ValueError) as exc:
             print(tr(f'Nie udało się sprawdzić skryptu instalacyjnego: {exc}', f'Could not inspect install script: {exc}'), file=sys.stderr)
@@ -125,6 +179,11 @@ def arch_install_plan(archives):
             found, notes = parse_arch_install_script(script)
         except ValueError as exc:
             print(tr(f'Nie można automatycznie przetłumaczyć skryptu instalacyjnego: {exc}', f'Cannot automatically translate install script: {exc}'), file=sys.stderr)
+            try:
+                saved = save_hook_review(script)
+                print(tr(f'Skrypt do sprawdzenia: {saved}', f'Script saved for review: {saved}'), file=sys.stderr)
+            except OSError as save_error:
+                print(tr(f'Nie udało się zapisać skryptu: {save_error}', f'Could not save script: {save_error}'), file=sys.stderr)
             return None
         actions.update(found)
         messages.extend(notes)
@@ -142,6 +201,9 @@ def nix_install_actions(actions):
     if 'mime' in actions:
         inputs.append('pkgs.shared-mime-info')
         commands.append('test -d "$out/share/mime"; update-mime-database "$out/share/mime"')
+    if 'icons' in actions:
+        inputs.append('pkgs.gtk3')
+        commands.append('test -d "$out/share/icons/hicolor"; gtk-update-icon-cache -q -f -t "$out/share/icons/hicolor"')
     return ' '.join(inputs), '\n    '.join(commands)
 
 
@@ -475,8 +537,8 @@ def convert_arch_archive(archive, dependencies):
         '(pkgs.lib.attrByPath [ ' + ' '.join(json.dumps(part) for part in dep.split('.')) + ' ] (throw "Missing package") pkgs)'
         for dep in dict.fromkeys(resolved))
     hook_inputs, _ = nix_install_actions(actions)
-    _, hook_commands = nix_install_actions(actions - {'desktop'})
-    _, post_commands = nix_install_actions(actions & {'desktop'})
+    _, hook_commands = nix_install_actions(actions - {'desktop', 'icons'})
+    _, post_commands = nix_install_actions(actions & {'desktop', 'icons'})
     package_name = 'arch-' + (re.sub(r'[^A-Za-z0-9+._-]+', '-', path.name.split('.pkg.tar', 1)[0]).strip('-') or 'package')
     expression = '''{ pkgs ? import <nixpkgs> {} }:
 pkgs.stdenv.mkDerivation {
