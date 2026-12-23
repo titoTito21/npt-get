@@ -43,6 +43,77 @@ def detected_dependencies(source_dir):
     return found
 
 
+def source_build_command(root, helper):
+    packages = ['python3', 'gnumake', 'cmake', 'meson', 'ninja', 'pkg-config', 'stdenv.cc',
+                'emacs-nox', 'texinfo', 'pacman', 'patchelf', 'fakeroot', 'file', 'binutils', 'libarchive', 'zstd']
+    return ['nix', 'shell', *('nixpkgs#' + p for p in packages), '--command', 'python3', helper, str(root)]
+
+
+def aur_loader_path():
+    result = subprocess.run(['nix', 'build', '--no-link', '--print-out-paths', 'nixpkgs#glibc'], text=True, capture_output=True, check=False)
+    if result.returncode:
+        print(result.stderr, file=sys.stderr); return None
+    return next((p for p in result.stdout.splitlines() if p.startswith('/nix/store/')), None)
+
+
+def build_aur_dependency(name, parent, helper, active, cache):
+    """Build an AUR dependency and return store paths for its full dependency graph."""
+    if name in cache: return cache[name]
+    if name in active:
+        print(tr(f'Cykliczna zależność AUR: {name}', f'Cyclic AUR dependency: {name}'), file=sys.stderr)
+        return None
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.+\-]*', name): return None
+    active.add(name)
+    try:
+        root = Path(tempfile.mkdtemp(prefix='aur-dep-', dir=parent))
+        for directory in ('home', 'config', 'runtime', 'cache', 'bin'):
+            (root / directory).mkdir(mode=0o700)
+        standin = root / 'bin/spd-say'
+        standin.write_text('#!/bin/sh\nexit 0\n'); standin.chmod(0o755)
+        if run(['git', 'clone', '--depth', '1', '--', 'https://aur.archlinux.org/' + name + '.git', str(root / 'source')]):
+            return None
+        if not (root / 'source/.SRCINFO').is_file():
+            print(tr(f'Brak .SRCINFO dla {name}.', f'Missing .SRCINFO for {name}.'), file=sys.stderr); return None
+        paths = []
+        for dep in detected_dependencies(root / 'source'):
+            try:
+                result = subprocess.run(['nix', 'build', '--no-link', '--print-out-paths', 'nixpkgs#' + dep], text=True, capture_output=True, check=False)
+            except OSError as exc:
+                print(str(exc), file=sys.stderr); return None
+            if result.returncode:
+                found = build_aur_dependency(dep, parent, helper, active, cache)
+                if found is None: return None
+                paths.extend(found)
+            else:
+                paths.extend(p for p in result.stdout.splitlines() if p.startswith('/nix/store/'))
+                outputs = subprocess.run(['nix', 'eval', '--json', 'nixpkgs#' + dep + '.outputs'], text=True, capture_output=True, check=False)
+                try: has_dev = outputs.returncode == 0 and 'dev' in json.loads(outputs.stdout)
+                except (ValueError, TypeError): has_dev = False
+                if has_dev:
+                    dev = subprocess.run(['nix', 'build', '--no-link', '--print-out-paths', 'nixpkgs#' + dep + '.dev'], text=True, capture_output=True, check=False)
+                    if dev.returncode: return None
+                    paths.extend(p for p in dev.stdout.splitlines() if p.startswith('/nix/store/'))
+        loader = aur_loader_path()
+        if not loader: return None
+        paths = list(dict.fromkeys([*paths, loader]))
+        (root / 'dependencies').write_text('\n'.join(paths))
+        command = source_build_command(root, helper)
+        print(tr(f'Buduję zależność AUR: {name}', f'Building AUR dependency: {name}'), flush=True)
+        if run(command) or run(command + ['install']): return None
+        stage = root / 'stage'
+        content = next((p for p in (stage / 'usr/local', stage / 'usr') if p.is_dir() and any(p.iterdir())), None)
+        if content is None:
+            print(tr(f'Brak plików instalacyjnych zależności {name}.', f'No installable files for dependency {name}.'), file=sys.stderr); return None
+        result = subprocess.run(['nix', 'store', 'add-path', str(content)], text=True, capture_output=True, check=False)
+        store = result.stdout.strip()
+        if result.returncode or not store.startswith('/nix/store/') or '\n' in store:
+            print(result.stderr, file=sys.stderr); return None
+        cache[name] = [*paths, store]
+        return cache[name]
+    finally:
+        active.remove(name)
+
+
 def build_package(source, build_deps=None, source_kind="github"):
     """Fetch and build common projects without a package-specific recipe."""
     if source.startswith('-') or not source:
@@ -120,6 +191,8 @@ def build_package(source, build_deps=None, source_kind="github"):
     detected = detected_dependencies(root / 'source')
     dep_paths = []
     unresolved = []
+    helper = os.environ.get('NPT_GET_SOURCE_BUILDER', str(Path(__file__).resolve().with_name('source_build.py')))
+    aur_cache = {}
     for dep in dict.fromkeys(build_deps + detected):
         explicit = dep in build_deps
         print(tr(f'Sprawdzam zależność: {dep}', f'Checking dependency: {dep}'), flush=True)
@@ -134,6 +207,11 @@ def build_package(source, build_deps=None, source_kind="github"):
             if explicit:
                 print(result.stderr, file=sys.stderr); return result.returncode
             print(tr(f'Nie znaleziono {dep} pod tą nazwą w nixpkgs. Może być potrzebna inna nazwa.', f'{dep} was not found under that name in nixpkgs. It may have a different name.'), file=sys.stderr)
+            if (root / 'source/PKGBUILD').is_file():
+                paths = build_aur_dependency(dep, state, helper, {display_name}, aur_cache)
+                if paths is not None:
+                    dep_paths.extend(p for p in paths if p not in dep_paths)
+                    continue
             unresolved.append(dep)
             continue
         for path in result.stdout.splitlines():
@@ -153,13 +231,15 @@ def build_package(source, build_deps=None, source_kind="github"):
             print(tr('Brak .SRCINFO: nie można sprawdzić zależności pakietu AUR.', 'Missing .SRCINFO: cannot inspect AUR dependencies.'), file=sys.stderr)
             return 1
         if unresolved:
-            print(tr('Przerwano: npt-get nie potrafi jeszcze zbudować brakujących zależności AUR.', 'Aborted: npt-get cannot yet build missing AUR dependencies.'), file=sys.stderr)
+            print(tr('Przerwano: nie udało się zbudować zależności AUR.', 'Aborted: failed to build AUR dependencies.'), file=sys.stderr)
             return 1
+        loader = aur_loader_path()
+        if not loader: return 1
+        if loader not in dep_paths: dep_paths.append(loader)
     (root / 'dependencies').write_text('\n'.join(dep_paths))
-    helper = os.environ.get('NPT_GET_SOURCE_BUILDER', str(Path(__file__).resolve().with_name('source_build.py')))
     print(tr(f'Źródła i wynik budowania: {root}', f'Source and build output: {root}'), flush=True)
     print(tr('Programy projektu zostaną uruchomione podczas budowania.', 'Project build commands will be executed.'), flush=True)
-    command = ['nix', 'shell', 'nixpkgs#python3', 'nixpkgs#gnumake', 'nixpkgs#cmake', 'nixpkgs#meson', 'nixpkgs#ninja', 'nixpkgs#pkg-config', 'nixpkgs#stdenv.cc', 'nixpkgs#emacs-nox', 'nixpkgs#texinfo', 'nixpkgs#pacman', 'nixpkgs#fakeroot', 'nixpkgs#file', 'nixpkgs#binutils', 'nixpkgs#libarchive', 'nixpkgs#zstd', '--command', 'python3', helper, str(root)]
+    command = source_build_command(root, helper)
     code = run(command)
     if code: return code
     while True:

@@ -70,9 +70,19 @@ class NewFeaturesTests(unittest.TestCase):
             (source / 'PKGBUILD').write_text('pkgname=example\n')
             (source / '.SRCINFO').write_text('depends = missing-aur-dep\n')
             failed = unittest.mock.Mock(returncode=1, stderr='not found', stdout='')
-            with patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m.subprocess, 'run', return_value=failed), patch.object(m, 'run') as run:
+            with patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m.subprocess, 'run', return_value=failed), patch.object(m, 'build_aur_dependency', return_value=None), patch.object(m, 'run') as run:
                 self.assertEqual(m.build_package(str(source)), 1)
                 run.assert_not_called()
+
+    def test_aur_dependency_cycles_are_rejected(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(m, 'run') as run:
+            self.assertIsNone(m.build_aur_dependency('demo', Path(folder), '/helper', {'demo'}, {}))
+            run.assert_not_called()
+
+    def test_aur_dependencies_are_cached(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(m, 'run') as run:
+            self.assertEqual(m.build_aur_dependency('demo', Path(folder), '/helper', set(), {'demo': ['/nix/store/abc-demo']}), ['/nix/store/abc-demo'])
+            run.assert_not_called()
 
     def test_services_do_not_start_or_stop(self):
         with patch.object(m, 'run', return_value=0) as run:

@@ -24,6 +24,10 @@ def main():
         paths = [str(Path(dep) / suffix) for dep in dependencies for suffix in suffixes if (Path(dep) / suffix).is_dir()]
         if paths:
             env[variable] = os.pathsep.join(paths + ([env[variable]] if env.get(variable) else []))
+    libdirs = [str(Path(dep) / 'lib') for dep in dependencies if (Path(dep) / 'lib').is_dir()]
+    if libdirs:
+        linker_flags = ' '.join('-Wl,-rpath,' + path for path in libdirs)
+        env['LDFLAGS'] = (env.get('LDFLAGS', '') + ' ' + linker_flags).strip()
     # Keep the speech stand-in first even when dependencies provide binaries.
     env['PATH'] = str(root / 'bin') + os.pathsep + env['PATH']
     env.pop('DISPLAY', None)
@@ -44,9 +48,40 @@ def main():
                 print('No AUR package archive was built.', file=sys.stderr); return 1
             stage = root / 'stage'
             stage.mkdir(exist_ok=True)
-            for archive in archives:
-                code = run(['bsdtar', '-xf', str(archive), '-C', str(stage)])
-                if code: return code
+            # Use makepkg's staged files. On NixOS fakeroot may record wrong
+            # permissions in the Arch archive even when the staged files are correct.
+            package_dirs = [p for p in (source / 'pkg').iterdir() if p.is_dir()]
+            if not package_dirs:
+                print('No staged AUR package files were found.', file=sys.stderr); return 1
+            for package in package_dirs:
+                shutil.copytree(package, stage, symlinks=True, dirs_exist_ok=True)
+            # Retain Nix store dependencies and make them visible to ELF files.
+            usr = stage / 'usr'
+            if usr.is_dir() and dependencies:
+                refs = usr / 'share/npt-get/dependencies'
+                refs.mkdir(parents=True, exist_ok=True)
+                for index, dep in enumerate(dependencies):
+                    (refs / str(index)).symlink_to(dep)
+                rpath = ':'.join(libdirs)
+                for item in usr.rglob('*'):
+                    if item.is_symlink() or not item.is_file(): continue
+                    try:
+                        with item.open('rb') as f: is_elf = f.read(4) == b'\x7fELF'
+                    except OSError:
+                        continue
+                    if not is_elf: continue
+                    probe = subprocess.run(['patchelf', '--print-rpath', str(item)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    if probe.returncode == 0 and rpath:
+                        code = run(['patchelf', '--add-rpath', rpath, str(item)])
+                        if code: return code
+                    interpreter = subprocess.run(['patchelf', '--print-interpreter', str(item)], env=env, capture_output=True, text=True)
+                    if interpreter.returncode == 0 and interpreter.stdout.strip().startswith(('/lib/', '/lib64/')):
+                        loader_name = Path(interpreter.stdout.strip()).name
+                        loader = next((Path(dep) / 'lib' / loader_name for dep in dependencies if (Path(dep) / 'lib' / loader_name).is_file()), None)
+                        if loader is None:
+                            print('Cannot find a Nix dynamic loader for ' + str(item), file=sys.stderr); return 1
+                        code = run(['patchelf', '--set-interpreter', str(loader), str(item)])
+                        if code: return code
             return 0
         makepkg = shutil.which('makepkg', path=env['PATH'])
         if not makepkg:
