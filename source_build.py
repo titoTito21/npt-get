@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Build common source layouts in an isolated environment, without installing."""
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+def main():
+    root = Path(sys.argv[1])
+    source = root / 'source'
+    env = os.environ.copy()
+    env.update(HOME=str(root / 'home'), XDG_CONFIG_HOME=str(root / 'config'),
+               XDG_RUNTIME_DIR=str(root / 'runtime'), XDG_CACHE_HOME=str(root / 'cache'),
+               DBUS_SESSION_BUS_ADDRESS='disabled:', PATH=str(root / 'bin') + os.pathsep + env.get('PATH', ''))
+    env.pop('DISPLAY', None)
+    env.pop('WAYLAND_DISPLAY', None)
+    if shutil.which('spd-say', path=env['PATH']) != str(root / 'bin' / 'spd-say'):
+        print('Speech stand-in is not active.', file=sys.stderr)
+        return 1
+    def run(args):
+        print('+', ' '.join(args), flush=True)
+        return subprocess.run(args, cwd=source, env=env, check=False).returncode
+    if (source / 'CMakeLists.txt').is_file():
+        code = run(['cmake', '-S', '.', '-B', 'build', '-DCMAKE_INSTALL_PREFIX=' + str(root / 'output')])
+        return code or run(['cmake', '--build', 'build'])
+    if (source / 'meson.build').is_file():
+        code = run(['meson', 'setup', 'build', '--prefix', str(root / 'output')])
+        return code or run(['meson', 'compile', '-C', 'build'])
+    if (source / 'configure').is_file():
+        code = run(['sh', './configure', '--prefix=' + str(root / 'output')])
+        return code or run(['make'])
+    if (source / 'Makefile').is_file() or (source / 'makefile').is_file():
+        return run(['make'])
+    print('No supported build system found (CMake, Meson, configure or Makefile).', file=sys.stderr)
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

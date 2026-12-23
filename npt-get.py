@@ -25,24 +25,11 @@ def tr(pl, en):
 
 
 def build_package(source):
-    """Build a Nix expression or flake, without installing it."""
+    """Fetch and build common projects without a package-specific recipe."""
     if source.startswith('-') or not source:
         print(tr('Nieprawidłowe źródło.', 'Invalid source.'), file=sys.stderr); return 1
-    recipes = Path(os.environ.get('NPT_GET_RECIPES', Path(__file__).resolve().parent / 'recipes'))
-    if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', source):
-        recipe = recipes / (source + '.nix')
-        if recipe.is_file():
-            print(tr(f'Buduję {source} ze źródeł według przepisu {recipe}.', f'Building {source} from source using {recipe}.'), flush=True)
-            return run(['nix', 'build', '--file', str(recipe)])
-    path = Path(source).expanduser()
-    if path.exists():
-        path = path.resolve()
-        if path.is_file() and path.suffix == '.nix':
-            return run(['nix', 'build', '--file', str(path)])
-        if path.is_dir() and not (path / 'flake.nix').exists() and (path / 'default.nix').is_file():
-            return run(['nix', 'build', '--file', str(path / 'default.nix')])
-        return run(['nix', 'build', 'path:' + str(path)])
-    if re.fullmatch(r'[A-Za-z0-9_.-]+', source):
+    local = Path(source).expanduser()
+    if not local.exists() and re.fullmatch(r'[A-Za-z0-9_.-]+', source):
         url = 'https://api.github.com/search/repositories?' + urllib.parse.urlencode({'q': source + ' in:name', 'per_page': 5})
         try:
             req = urllib.request.Request(url, headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'npt-get'})
@@ -59,11 +46,30 @@ def build_package(source):
         if not answer.isascii() or not answer.isdigit() or not 1 <= int(answer) <= len(items): return 1
         name = items[int(answer) - 1].get('full_name', '')
         if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', name): return 1
-        source = 'github:' + name
-    elif source.startswith('https://github.com/'):
-        source = 'git+' + source
-    print(tr('Buduję flake Nix. Projekt bez flake wymaga lokalnego przepisu Nix.', 'Building a Nix flake. A project without a flake needs a local Nix expression.'), flush=True)
-    return run(['nix', 'build', source])
+        source = 'https://github.com/' + name + '.git'
+    elif source.startswith('github:'):
+        name = source[len('github:'):]
+        if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', name):
+            print(tr('Nieprawidłowy adres GitHub.', 'Invalid GitHub reference.'), file=sys.stderr); return 1
+        source = 'https://github.com/' + name + '.git'
+    state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'npt-get/builds'
+    state.mkdir(parents=True, mode=0o700, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix='build-', dir=state))
+    for directory in ('home', 'config', 'runtime', 'cache', 'bin'):
+        (root / directory).mkdir(mode=0o700)
+    standin = root / 'bin/spd-say'
+    standin.write_text('#!/bin/sh\nexit 0\n'); standin.chmod(0o755)
+    if local.is_dir():
+        shutil.copytree(local.resolve(), root / 'source', symlinks=True, ignore=shutil.ignore_patterns('.git'))
+    elif source.startswith(('https://', 'http://', 'ssh://')):
+        code = run(['git', 'clone', '--depth', '1', '--', source, str(root / 'source')])
+        if code: return code
+    else:
+        print(tr('Podaj katalog projektu lub adres repozytorium Git.', 'Provide a project directory or a Git repository URL.'), file=sys.stderr); return 1
+    helper = os.environ.get('NPT_GET_SOURCE_BUILDER', str(Path(__file__).resolve().with_name('source_build.py')))
+    print(tr(f'Źródła i wynik budowania: {root}', f'Source and build output: {root}'), flush=True)
+    print(tr('Programy projektu zostaną uruchomione podczas budowania.', 'Project build commands will be executed.'), flush=True)
+    return run(['nix', 'shell', 'nixpkgs#python3', 'nixpkgs#gnumake', 'nixpkgs#cmake', 'nixpkgs#meson', 'nixpkgs#ninja', 'nixpkgs#pkg-config', 'nixpkgs#stdenv.cc', 'nixpkgs#emacs-nox', 'nixpkgs#texinfo', '--command', 'python3', helper, str(root)])
 
 
 def configure_user_services(enable, disable):
@@ -406,7 +412,7 @@ def main():
         if name == 'install':
             q.add_argument('--enable-service', action='append', default=[], metavar='UNIT', help=tr('włącz automatyczne uruchamianie usługi użytkownika', 'enable a user service at login'))
             q.add_argument('--disable-service', action='append', default=[], metavar='UNIT', help=tr('wyłącz automatyczne uruchamianie usługi użytkownika', 'disable a user service at login'))
-    build = sub.add_parser('build', help=tr('zbuduj projekt z flake lub lokalnego przepisu Nix', 'build a flake or local Nix expression'))
+    build = sub.add_parser('build', help=tr('zbuduj projekt ze źródeł', 'build a project from source'))
     build.add_argument('source')
     system = sub.add_parser('system', help=tr('przygotuj zmiany systemowe do przejrzenia', 'prepare system changes for review'))
     system.add_argument('action', choices=['plan', 'upgrade-plan'])

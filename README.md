@@ -34,16 +34,18 @@ npt-get install syncthing --disable-service syncthing.service
 
 Both options can be repeated. They use `systemctl --user enable` or `disable`; they do not start or stop services. The unit must already be visible to systemd. For system services, use an offered NixOS option and review the proposed system change. A package does not always provide a service or a NixOS option.
 
-## Build
+## Build from source
 
 ```sh
 npt-get build speechd-el
 npt-get build github:OWNER/REPOSITORY
+npt-get build https://example.com/REPOSITORY.git
 npt-get build ./my-project
-npt-get build ./default.nix
 ```
 
-A package in the bundled recipe catalog is built from source. The catalog currently includes `speechd-el`. Recipes describe the source, dependencies and build steps; add more recipes in `recipes/`. For a name without a catalog recipe, npt-get searches GitHub and asks you to select a repository. Remote sources found this way need a Nix flake. Local projects can use a flake or `default.nix`. A project without a Nix build definition needs a suitable Nix expression first. Building produces a Nix result; it does not install it. Review source code and build definitions before choosing a project.
+A bare name searches GitHub and asks you to choose a repository. The command copies or clones the source into a private build directory, detects CMake, Meson, configure or Make, and runs its build commands. Nix supplies common build tools; the project does not need a Nix expression. The path to the source and build output is printed. The project is not installed.
+
+Projects may need other dependencies or custom build steps. In that case the automatic build can fail and the project instructions must be followed. Build commands execute code from the project; review the source before building.
 
 ## Other commands
 

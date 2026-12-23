@@ -21,27 +21,22 @@ class NewFeaturesTests(unittest.TestCase):
         with patch.dict(os.environ, {'LANG': 'pt_BR.UTF-8'}, clear=True):
             self.assertFalse(m.polish())
 
-    def test_local_expression(self):
+    def test_local_project_uses_generic_builder(self):
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / 'default.nix'
-            path.write_text('{}')
-            with patch.object(m, 'run', return_value=0) as run:
-                self.assertEqual(m.build_package(folder), 0)
-                run.assert_called_once_with(['nix', 'build', '--file', str(path)])
+            source = Path(folder) / 'project'
+            source.mkdir()
+            (source / 'Makefile').write_text('all:\n\t@true\n')
+            with patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m, 'run', return_value=0) as run:
+                self.assertEqual(m.build_package(str(source)), 0)
+                self.assertEqual(run.call_args.args[0][:2], ['nix', 'shell'])
+                self.assertTrue((Path(run.call_args.args[0][-1]) / 'source/Makefile').exists())
 
     def test_search_requires_selection(self):
-        data = json.dumps({'items': [{'full_name': 'owner/speechd-el', 'html_url': 'https://github.com/owner/speechd-el'}]}).encode()
-        with patch.object(m.urllib.request, 'urlopen', return_value=io.BytesIO(data)), patch('builtins.input', return_value='1'), patch.object(m, 'run', return_value=0) as run:
-            self.assertEqual(m.build_package('example-package'), 0)
-            run.assert_called_once_with(['nix', 'build', 'github:owner/speechd-el'])
-
-    def test_catalog_recipe_builds_from_source(self):
-        with tempfile.TemporaryDirectory() as folder:
-            recipe = Path(folder) / 'speechd-el.nix'
-            recipe.write_text('{}')
-            with patch.dict(os.environ, {'NPT_GET_RECIPES': folder}), patch.object(m, 'run', return_value=0) as run:
-                self.assertEqual(m.build_package('speechd-el'), 0)
-                run.assert_called_once_with(['nix', 'build', '--file', str(recipe)])
+        data = json.dumps({'items': [{'full_name': 'owner/example', 'html_url': 'https://github.com/owner/example'}]}).encode()
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'XDG_STATE_HOME': folder}), patch.object(m.urllib.request, 'urlopen', return_value=io.BytesIO(data)), patch('builtins.input', return_value='1'), patch.object(m, 'run', return_value=0) as run:
+            self.assertEqual(m.build_package('example'), 0)
+            self.assertEqual(run.call_args_list[0].args[0][:5], ['git', 'clone', '--depth', '1', '--'])
+            self.assertEqual(run.call_args_list[1].args[0][:2], ['nix', 'shell'])
 
     def test_services_do_not_start_or_stop(self):
         with patch.object(m, 'run', return_value=0) as run:
